@@ -9,6 +9,7 @@ and the bounded warning limiter.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any
 
 import pytest
@@ -107,9 +108,15 @@ def _make_gate_adapter(
 
 
 async def _deliver(
-    adapter: MatrixAdapter, sender: str, content: dict[str, Any]
+    adapter: MatrixAdapter,
+    sender: str,
+    content: dict[str, Any],
+    *,
+    event_id: str | None = None,
 ) -> None:
-    event = _make_fake_nio_event(sender=sender, content=content)
+    event = _make_fake_nio_event(
+        sender=sender, content=content, event_id=event_id or f"${uuid.uuid4().hex}"
+    )
     await adapter._on_room_message(_to_event_dict(_make_fake_room(), event))
 
 
@@ -171,10 +178,15 @@ class TestPeerRelayWarningLimiter:
     def test_entries_are_bounded(self) -> None:
         limiter = PeerRelayWarningLimiter(max_entries=3)
         for index in range(5):
-            limiter.should_warn(f"@s{index}:example.org", "untrusted", float(index))
+            assert limiter.should_warn(
+                f"@s{index}:example.org", "untrusted", float(index)
+            ) is (index < 3)
         assert len(limiter._last) == 3
-        # The oldest entry was evicted, so its sender warns again.
-        assert limiter.should_warn("@s0:example.org", "untrusted", 100.0) is True
+        assert limiter.should_warn("@s0:example.org", "untrusted", 100.0) is False
+        assert limiter.should_warn("@s3:example.org", "untrusted", 299.9) is False
+        assert limiter.should_warn("@s3:example.org", "untrusted", 300.0) is True
+        assert limiter.should_warn("@s1:example.org", "untrusted", 300.0) is False
+        assert len(limiter._last) == 3
 
 
 # ===================================================================
@@ -361,7 +373,7 @@ class TestPeerRelayGateWarnings:
     async def test_untrusted_drop_warns_with_remedy(self) -> None:
         """The untrusted warning names sender, room, event, and the remedy."""
         adapter, _published, _ = _make_gate_adapter(trusted_relays=())
-        await _deliver(adapter, _OTHER, _coherent_content())
+        await _deliver(adapter, _OTHER, _coherent_content(), event_id="$evt-001")
 
         warnings = [
             record for record in self._records() if record.levelno == logging.WARNING
@@ -486,3 +498,88 @@ class TestPeerRelayGateDiagnostics:
         assert diag["trusted_relay_count"] == 0
         assert diag["inbound_filtered_untrusted_relay"] == 1
         assert diag["inbound_filtered_invalid_relay_envelope"] == 0
+
+
+def _edit_content(replacement: dict[str, Any], **outer: Any) -> dict[str, Any]:
+    return {
+        "msgtype": "m.text",
+        "body": "* fallback",
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        "m.new_content": replacement,
+        **outer,
+    }
+
+
+@pytest.mark.parametrize(
+    "claim", [_coherent_content, _minimal_content, _malformed_content]
+)
+async def test_unlisted_replacement_claim_is_dropped(claim) -> None:
+    adapter, published, _ = _make_gate_adapter(())
+    await _deliver(adapter, _OTHER, _edit_content(claim()))
+    assert published == []
+    assert adapter._inbound_filtered_untrusted_relay == 1
+    assert adapter._inbound_filtered_invalid_relay_envelope == 0
+
+
+@pytest.mark.parametrize("claim", [_coherent_content, _minimal_content])
+async def test_listed_replacement_claim_preserves_wire_identity(claim) -> None:
+    adapter, published, _ = _make_gate_adapter((_RELAY,))
+    await _deliver(adapter, _RELAY, _edit_content(claim("replacement")))
+    assert len(published) == 1
+    event = published[0]
+    assert event.source_adapter == "matrix-gate"
+    assert event.source_transport_id == _RELAY
+    assert event.payload["body"] == "replacement"
+    assert event.relations[0].relation_type == "edit"
+    target = event.relations[0].target_native_ref
+    assert target is not None
+    assert target.native_message_id == "$original"
+
+
+@pytest.mark.parametrize("invalid_outer", [False, True])
+async def test_listed_edit_rejects_either_invalid_claim_layer(invalid_outer) -> None:
+    adapter, published, _ = _make_gate_adapter((_RELAY,))
+    outer = _malformed_content() if invalid_outer else _coherent_content()
+    inner = _coherent_content() if invalid_outer else _malformed_content()
+    await _deliver(adapter, _RELAY, _edit_content(inner, medre=outer["medre"]))
+    assert published == []
+    assert adapter._inbound_filtered_invalid_relay_envelope == 1
+
+
+async def test_listed_replacement_loop_hint_uses_effective_claim() -> None:
+    adapter, published, _ = _make_gate_adapter((_RELAY,))
+    own = MatrixMetadataEnvelope(
+        canonical_event_id=_CLAIM_MARKER, source_adapter="matrix-gate"
+    ).to_content()
+    await _deliver(adapter, _RELAY, _edit_content({**_coherent_content(), **own}))
+    assert published == []
+    assert adapter._inbound_suppressed_envelope == 1
+    await _deliver(adapter, _RELAY, _edit_content(_coherent_content(), **own))
+    assert len(published) == 1
+    assert adapter._inbound_suppressed_envelope == 1
+
+
+async def test_unlisted_ordinary_edit_and_unused_replacement_not_gated() -> None:
+    adapter, published, _ = _make_gate_adapter(())
+    await _deliver(adapter, _OTHER, _edit_content({"body": "ordinary edit"}))
+    await _deliver(
+        adapter,
+        _OTHER,
+        {
+            "msgtype": "m.text",
+            "body": "ordinary",
+            "m.new_content": _coherent_content(),
+        },
+    )
+    assert len(published) == 2
+    assert adapter._inbound_filtered_untrusted_relay == 0
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1"])
+async def test_listed_non_integer_schema_version_is_dropped(version) -> None:
+    adapter, published, _ = _make_gate_adapter((_RELAY,))
+    content = _coherent_content()
+    content["medre"]["envelope"]["schema_version"] = version
+    await _deliver(adapter, _RELAY, content)
+    assert published == []
+    assert adapter._inbound_filtered_invalid_relay_envelope == 1

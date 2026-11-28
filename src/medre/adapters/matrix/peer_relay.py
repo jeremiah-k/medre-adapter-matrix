@@ -47,6 +47,8 @@ class PeerRelayWarningLimiter:
         interval_seconds: float = DEFAULT_WARNING_INTERVAL_SECONDS,
         max_entries: int = DEFAULT_WARNING_MAX_ENTRIES,
     ) -> None:
+        if interval_seconds <= 0 or max_entries <= 0:
+            raise ValueError("warning interval and capacity must be positive")
         self.interval_seconds = interval_seconds
         self.max_entries = max_entries
         self._last: OrderedDict[tuple[str, str], float] = OrderedDict()
@@ -56,14 +58,20 @@ class PeerRelayWarningLimiter:
 
         The first observation warns and starts the interval; a repeat inside
         the interval stays silent, and the next observation at or past the
-        interval warns again.
+        interval may warn again. New keys are suppressed while capacity is
+        occupied by unexpired records.
         """
         key = (sender, reason)
         last = self._last.get(key)
-        warn = last is None or now < last or now - last >= self.interval_seconds
-        if warn:
-            self._last[key] = now
-        self._last.move_to_end(key)
-        if len(self._last) > self.max_entries:
-            self._last.popitem(last=False)
-        return warn
+        if last is not None and now - last < self.interval_seconds:
+            return False
+        # Never evict an unexpired warning to make room for a new sender.
+        # Overflow drops still increment counters and appear at DEBUG.
+        if last is None and len(self._last) >= self.max_entries:
+            for expired, warned_at in tuple(self._last.items()):
+                if now - warned_at >= self.interval_seconds:
+                    del self._last[expired]
+            if len(self._last) >= self.max_entries:
+                return False
+        self._last[key] = now
+        return True

@@ -73,7 +73,6 @@ from medre.adapters.matrix.event_shape import (
     attachment_candidate_from_matrix_media,
     matrix_relay_metadata,
 )
-from medre.adapters.matrix.metadata import MatrixMetadataEnvelope
 from medre.adapters.matrix.outbound import (
     MatrixOutboundEnvelopeError,
     MatrixOutboundOperation,
@@ -82,7 +81,11 @@ from medre.adapters.matrix.peer_relay import (
     PeerRelayWarningLimiter,
     carries_medre_content,
 )
-from medre.adapters.matrix.relations import MatrixRelationHandler
+from medre.adapters.matrix.relations import (
+    MatrixRelationHandler,
+    extract_matrix_relation,
+    matrix_content_layers,
+)
 from medre.adapters.matrix.session import MatrixSession
 from medre.adapters.matrix.startup_info import build_startup_info
 from medre.config.adapters.matrix import MatrixConfig
@@ -284,7 +287,6 @@ class MatrixAdapter(AdapterContract):
         "_clock",
         "_codec",
         "_relation_handler",
-        "_envelope_handler",
         "_trusted_relays",
         "_relay_claim_warnings",
         "_started",
@@ -341,7 +343,6 @@ class MatrixAdapter(AdapterContract):
         self._clock: Callable[[], float] = time.monotonic
         self._codec = MatrixCodec(config.adapter_id, config)
         self._relation_handler = MatrixRelationHandler()
-        self._envelope_handler = MatrixMetadataEnvelope
         # Peer-relay trust gate: exact validated user IDs, and the bounded
         # warning throttle keyed by (sender, reason).
         self._trusted_relays = frozenset(config.trusted_relays)
@@ -1652,8 +1653,19 @@ class MatrixAdapter(AdapterContract):
         # never gated, in any configuration.  A plain return, never a raise,
         # so the SDK consumes the event and the durable sync checkpoint
         # keeps advancing.
-        content = (event.get("source") or {}).get("content")
-        if carries_medre_content(content):
+        source = event.get("source")
+        source = source if isinstance(source, dict) else {}
+        event_type = event.get("event_type")
+        if not isinstance(event_type, str) or not event_type.strip():
+            event_type = source.get("type")
+        relation = extract_matrix_relation(source, event_type)
+        claims = tuple(
+            layer
+            for layer in matrix_content_layers(source, relation)
+            if carries_medre_content(layer)
+        )
+        relay_metadata: dict[str, object] | None = None
+        if claims:
             event_id = str(event.get("event_id", "") or "")
             if sender not in self._trusted_relays:
                 self._inbound_filtered_untrusted_relay += 1
@@ -1682,7 +1694,13 @@ class MatrixAdapter(AdapterContract):
                     )
                 return
             try:
-                coherent = matrix_relay_metadata(content) is not None
+                # Validate every claim, including one shadowed by a replacement.
+                # Only the final (effective) claim participates in the loop hint.
+                for claim in claims:
+                    relay_metadata = matrix_relay_metadata(claim)
+                    if relay_metadata is None:
+                        break
+                coherent = relay_metadata is not None
             except Exception:
                 # Hostile wire content must fail closed into the drop path,
                 # never break the sync callback; exception text can contain
@@ -1724,12 +1742,14 @@ class MatrixAdapter(AdapterContract):
             # peer — a forged hint from an unlisted sender cannot cause a
             # silent drop (the gate has already dropped that sender's
             # envelope-carrying message before decode).
-            content = (event.get("source") or {}).get("content", {})
-            envelope = self._envelope_handler.from_content(content)
+            envelope = (
+                relay_metadata.get("medre_envelope")
+                if relay_metadata is not None
+                else None
+            )
             if (
-                envelope is not None
-                and envelope.source_adapter == self.adapter_id
-                and (sender == self._config.user_id or sender in self._trusted_relays)
+                isinstance(envelope, dict)
+                and envelope.get("source_adapter") == self.adapter_id
             ):
                 self._inbound_suppressed_envelope += 1
                 self.ctx.logger.debug(

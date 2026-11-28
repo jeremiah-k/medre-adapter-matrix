@@ -2,7 +2,8 @@
 
 The Matrix adapter now ships a peer-relay trust list. The default trusts no
 other relay or bridge: an allowlisted room message carrying the MEDRE
-envelope (`content.medre`) is dropped unless its sender's exact Matrix user
+envelope (`content.medre` or a recognized edit's replacement `medre` key)
+is dropped unless its sender's exact Matrix user
 ID is listed under the adapter instance's new `trusted_relays` setting.
 Ordinary Matrix messages without the envelope are never gated.
 

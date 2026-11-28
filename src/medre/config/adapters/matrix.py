@@ -253,7 +253,8 @@ class MatrixConfig:
             if (
                 not isinstance(entry, str)
                 or not entry.startswith("@")
-                or ":" not in entry
+                or not entry[1:].partition(":")[0]
+                or not entry.partition(":")[2]
                 or any(character.isspace() for character in entry)
                 or "*" in entry
             ):

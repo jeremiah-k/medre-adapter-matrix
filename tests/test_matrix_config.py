@@ -915,3 +915,40 @@ def test_runtime_yaml_accepts_the_declared_verification_policy(tmp_path, monkeyp
         config.adapters.for_transport("matrix")["secure"].config.verification_policy
         == "strict"
     )
+
+
+@pytest.mark.parametrize("entry", ["@:example.org", "@relay:", "@:"])
+def test_trusted_relay_requires_nonempty_user_and_server(entry: str) -> None:
+    config = MatrixConfig(
+        adapter_id="matrix-1",
+        homeserver="https://matrix.example.org",
+        user_id="@bot:example.org",
+        access_token="test-only-token",
+        trusted_relays=(entry,),
+    )
+    with pytest.raises(MatrixConfigError, match="trusted_relays"):
+        config.validate()
+
+
+def test_runtime_yaml_preserves_trusted_relay_ids(tmp_path, monkeypatch):
+    from medre.config.loader import load_config
+
+    monkeypatch.setenv("MEDRE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("MEDRE_CONFIG", raising=False)
+    path = tmp_path / "bridge.yaml"
+    path.write_text(
+        """adapters:
+  matrix:
+    bridge:
+      adapter_kind: real
+      homeserver: https://matrix.example.org
+      user_id: "@bot:example.org"
+      access_token: test-only-token
+      trusted_relays: ["@mmrelay-bot:example.org"]
+""",
+        encoding="utf-8",
+    )
+    config, _, _ = load_config(path)
+    assert config.adapters.for_transport("matrix")["bridge"].config.trusted_relays == (
+        "@mmrelay-bot:example.org",
+    )

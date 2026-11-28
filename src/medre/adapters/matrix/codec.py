@@ -32,6 +32,7 @@ from medre.adapters.matrix.event_shape import (
 from medre.adapters.matrix.relations import (
     MatrixRelationDescriptor,
     extract_matrix_relation,
+    matrix_content_layers,
     strip_reply_fallback_body,
 )
 from medre.config.adapters.matrix import MatrixConfig
@@ -79,10 +80,6 @@ class MatrixCodec(AdapterCodec):
         """
         normalized = self._normalized_fields(native_event, room_id)
         source = normalized.source
-        content = source.get("content")
-        if not isinstance(content, dict):
-            content = {}
-
         room_id = normalized.room_id
         sender = normalized.sender
         event_id = normalized.event_id
@@ -90,14 +87,14 @@ class MatrixCodec(AdapterCodec):
         body = normalized.body
         relation = extract_matrix_relation(source, normalized.event_type)
 
-        effective_content = content
-        if relation is not None and relation.kind == "edit":
-            new_content = content.get("m.new_content")
-            if isinstance(new_content, dict):
-                effective_content = {**content, **new_content}
-                new_body = new_content.get("body")
-                if isinstance(new_body, str):
-                    body = new_body
+        layers = matrix_content_layers(source, relation)
+        effective_content = layers[0]
+        if len(layers) == 2:
+            new_content = layers[1]
+            effective_content = {**effective_content, **new_content}
+            new_body = new_content.get("body")
+            if isinstance(new_body, str):
+                body = new_body
 
         msgtype = normalized.msgtype
         if relation is not None and relation.kind == "edit":
@@ -121,7 +118,7 @@ class MatrixCodec(AdapterCodec):
             event_kind=event_kind,
             body=body,
             msgtype=effective_msgtype,
-            content=content,
+            content=layers[0],
             relation=relation,
         )
 
