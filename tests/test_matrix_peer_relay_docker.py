@@ -156,24 +156,19 @@ def _login(base_url: str, localpart: str, password: str) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="session")
-def trust_env() -> Any:
+def trust_env(tmp_path_factory: pytest.TempPathFactory) -> Any:
     """Boot one Synapse container with a plaintext shared room."""
     if not _docker_available():
         pytest.skip("Docker is not available")
     if not HAS_NIO:
         pytest.skip("mindroom-nio is required for the peer-relay scenario")
 
-    import tempfile
-
-    _docker("rm", "-f", "-v", _CONTAINER, timeout=30)
+    container = f"{_CONTAINER}-{uuid.uuid4().hex[:12]}"
     base_url = f"http://127.0.0.1:{_SYNAPSE_PORT}"
-    # Host-owned bind dir: the image's UID-991 files must stay readable and
-    # writable by later root-side config appends on the host.
-    parent = Path(tempfile.gettempdir()) / "medre-trust-synapse"
-    parent.mkdir(parents=True, exist_ok=True)
-    data_dir = parent / "synapse"
-    shutil.rmtree(data_dir, ignore_errors=True)
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # Each run owns its container and bind directory. Never remove another
+    # campaign's data or container to make room for this fixture.
+    data_dir = tmp_path_factory.mktemp("medre-trust-synapse") / "synapse"
+    data_dir.mkdir()
 
     _docker(
         "run",
@@ -219,23 +214,23 @@ def trust_env() -> Any:
             "  address:\n    per_second: 5\n    burst_count: 100\n"
         )
 
-    _docker(
-        "run",
-        "-d",
-        "--name",
-        _CONTAINER,
-        "-e",
-        f"SYNAPSE_SERVER_NAME={_SYNAPSE_SERVER_NAME}",
-        "-e",
-        "SYNAPSE_REPORT_STATS=no",
-        "-p",
-        f"127.0.0.1:{_SYNAPSE_PORT}:8008",
-        "-v",
-        f"{data_dir}:/data",
-        _SYNAPSE_IMAGE,
-        timeout=60,
-    )
     try:
+        _docker(
+            "run",
+            "-d",
+            "--name",
+            container,
+            "-e",
+            f"SYNAPSE_SERVER_NAME={_SYNAPSE_SERVER_NAME}",
+            "-e",
+            "SYNAPSE_REPORT_STATS=no",
+            "-p",
+            f"127.0.0.1:{_SYNAPSE_PORT}:8008",
+            "-v",
+            f"{data_dir}:/data",
+            _SYNAPSE_IMAGE,
+            timeout=60,
+        )
         _wait_ready(base_url)
 
         for localpart, password in (
@@ -245,7 +240,7 @@ def trust_env() -> Any:
         ):
             _docker(
                 "exec",
-                _CONTAINER,
+                container,
                 "register_new_matrix_user",
                 "-u",
                 localpart,
@@ -278,7 +273,7 @@ def trust_env() -> Any:
 
         env = SynapseTrustEnv(
             base_url=base_url,
-            container=_CONTAINER,
+            container=container,
             bot_user_id=bot_login["user_id"],
             bot_access_token=bot_login["access_token"],
             relay_user_id=relay_login["user_id"],
@@ -296,7 +291,7 @@ def trust_env() -> Any:
         yield env
     finally:
         with suppress(subprocess.SubprocessError, OSError):
-            _docker("rm", "-f", "-v", _CONTAINER, timeout=30)
+            _docker("rm", "-f", "-v", container, timeout=30)
 
 
 # ---------------------------------------------------------------------------
