@@ -166,7 +166,7 @@ def trust_env() -> Any:
     import tempfile
 
     _docker("rm", "-f", "-v", _CONTAINER, timeout=30)
-    base_url = f"http://localhost:{_SYNAPSE_PORT}"
+    base_url = f"http://127.0.0.1:{_SYNAPSE_PORT}"
     # Host-owned bind dir: the image's UID-991 files must stay readable and
     # writable by later root-side config appends on the host.
     parent = Path(tempfile.gettempdir()) / "medre-trust-synapse"
@@ -229,7 +229,7 @@ def trust_env() -> Any:
         "-e",
         "SYNAPSE_REPORT_STATS=no",
         "-p",
-        f"{_SYNAPSE_PORT}:8008",
+        f"127.0.0.1:{_SYNAPSE_PORT}:8008",
         "-v",
         f"{data_dir}:/data",
         _SYNAPSE_IMAGE,
@@ -339,9 +339,20 @@ class _PhaseRig:
         )
         await self.adapter.start(ctx)
         self._started = True
+        assert await wait_until(
+            lambda: self.adapter._session is not None and self.adapter._session.is_live,
+            timeout=_WAIT_PUBLISHED,
+        ), "initial sync did not complete"
 
     async def _publish(self, event: CanonicalEvent) -> None:
         self.published.append(event)
+
+    def observed(self, event_id: str) -> bool:
+        return any(
+            event.source_native_ref is not None
+            and event.source_native_ref.native_message_id == event_id
+            for event in self.published
+        )
 
     async def stop(self) -> None:
         if self._started:
@@ -444,7 +455,9 @@ async def test_peer_relay_gate_qualification(trust_env: Any, tmp_path: Path) -> 
         await untrusted_rig.start()
 
         # Case 1: an unlisted relay account's MEDRE envelope is dropped.
-        _send_message(env, env.relay_access_token, _coherent_envelope_content())
+        unlisted_id = _send_message(
+            env, env.relay_access_token, _coherent_envelope_content()
+        )
         assert await wait_until(
             lambda: untrusted_rig.adapter.diagnostics()[
                 "inbound_filtered_untrusted_relay"
@@ -466,21 +479,24 @@ async def test_peer_relay_gate_qualification(trust_env: Any, tmp_path: Path) -> 
         ]
         assert remedy, "expected the remedy warning for the untrusted drop"
         assert env.relay_user_id in remedy[0]
+        assert unlisted_id in remedy[0]
         assert _CLAIM_MARKER not in "".join(untrusted_rig.handler.messages())
 
         # Case 4: an ordinary message from an unlisted account is relayed.
-        _send_message(
+        ordinary_id = _send_message(
             env,
             env.other_access_token,
             {"msgtype": "m.text", "body": "ordinary room chatter"},
         )
         assert await wait_until(
-            lambda: len(untrusted_rig.published) >= 1,
+            lambda: untrusted_rig.observed(ordinary_id),
             timeout=_WAIT_PUBLISHED,
         )
         assert (
             untrusted_rig.adapter.diagnostics()["inbound_filtered_untrusted_relay"] == 1
         )
+        assert len(untrusted_rig.published) == 1
+        assert not untrusted_rig.observed(unlisted_id)
     finally:
         await untrusted_rig.stop()
 
@@ -497,9 +513,11 @@ async def test_peer_relay_gate_qualification(trust_env: Any, tmp_path: Path) -> 
         assert diag["trusted_relay_count"] == 1
 
         # Case 2: the same account, now listed, is relayed.
-        _send_message(env, env.relay_access_token, _coherent_envelope_content())
+        listed_id = _send_message(
+            env, env.relay_access_token, _coherent_envelope_content()
+        )
         assert await wait_until(
-            lambda: len(listed_rig.published) >= 1,
+            lambda: listed_rig.observed(listed_id),
             timeout=_WAIT_PUBLISHED,
         )
         assert listed_rig.adapter.diagnostics()["inbound_filtered_untrusted_relay"] == 0
@@ -509,7 +527,9 @@ async def test_peer_relay_gate_qualification(trust_env: Any, tmp_path: Path) -> 
         )
 
         # Case 3: the listed account's malformed envelope is dropped.
-        _send_message(env, env.relay_access_token, _malformed_envelope_content())
+        malformed_id = _send_message(
+            env, env.relay_access_token, _malformed_envelope_content()
+        )
         assert await wait_until(
             lambda: listed_rig.adapter.diagnostics()[
                 "inbound_filtered_invalid_relay_envelope"
@@ -525,5 +545,20 @@ async def test_peer_relay_gate_qualification(trust_env: Any, tmp_path: Path) -> 
         ]
         assert version_warning, "expected the version-check warning"
         assert env.relay_user_id in version_warning[0]
+        assert malformed_id in version_warning[0]
+
+        # A subsequent admitted event establishes progress past the drop.
+        barrier_id = _send_message(
+            env,
+            env.other_access_token,
+            {"msgtype": "m.text", "body": "after malformed envelope"},
+        )
+        assert await wait_until(
+            lambda: listed_rig.observed(barrier_id), timeout=_WAIT_PUBLISHED
+        )
+        assert len(listed_rig.published) == 2
+        assert not listed_rig.observed(malformed_id)
+        assert not listed_rig.observed(unlisted_id)
+        assert not listed_rig.observed(ordinary_id)
     finally:
         await listed_rig.stop()
