@@ -64,6 +64,18 @@ def _content(source: dict[str, Any]) -> dict[str, Any]:
     return content if isinstance(content, dict) else {}
 
 
+def matrix_content_layers(
+    source: dict[str, Any], relation: MatrixRelationDescriptor | None
+) -> tuple[dict[str, Any], ...]:
+    """Return wire content layers in the same order used for edit decoding."""
+    content = _content(source)
+    if relation is not None and relation.kind == "edit":
+        replacement = content.get("m.new_content")
+        if isinstance(replacement, dict):
+            return content, replacement
+    return (content,)
+
+
 def _relates_to(source: dict[str, Any]) -> dict[str, Any]:
     relates_to = _content(source).get("m.relates_to")
     return relates_to if isinstance(relates_to, dict) else {}

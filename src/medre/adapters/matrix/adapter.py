@@ -71,13 +71,21 @@ from medre.adapters.matrix.errors import (
 from medre.adapters.matrix.event_shape import (
     MATRIX_NATIVE_SCHEMA_VERSION,
     attachment_candidate_from_matrix_media,
+    matrix_relay_metadata,
 )
-from medre.adapters.matrix.metadata import MatrixMetadataEnvelope
 from medre.adapters.matrix.outbound import (
     MatrixOutboundEnvelopeError,
     MatrixOutboundOperation,
 )
-from medre.adapters.matrix.relations import MatrixRelationHandler
+from medre.adapters.matrix.peer_relay import (
+    PeerRelayWarningLimiter,
+    carries_medre_content,
+)
+from medre.adapters.matrix.relations import (
+    MatrixRelationHandler,
+    extract_matrix_relation,
+    matrix_content_layers,
+)
 from medre.adapters.matrix.session import MatrixSession
 from medre.adapters.matrix.startup_info import build_startup_info
 from medre.config.adapters.matrix import MatrixConfig
@@ -279,7 +287,8 @@ class MatrixAdapter(AdapterContract):
         "_clock",
         "_codec",
         "_relation_handler",
-        "_envelope_handler",
+        "_trusted_relays",
+        "_relay_claim_warnings",
         "_started",
         "_starting",
         "_adapter_start_epoch",
@@ -301,6 +310,9 @@ class MatrixAdapter(AdapterContract):
         "_inbound_filtered_encryption_policy",
         "_inbound_suppressed_startup",
         "_inbound_suppressed_stale",
+        # Peer-relay trust gate counters
+        "_inbound_filtered_untrusted_relay",
+        "_inbound_filtered_invalid_relay_envelope",
         # Attachment transfer diagnostics
         "_inbound_attachment_retained",
         "_inbound_attachment_unavailable",
@@ -331,7 +343,10 @@ class MatrixAdapter(AdapterContract):
         self._clock: Callable[[], float] = time.monotonic
         self._codec = MatrixCodec(config.adapter_id, config)
         self._relation_handler = MatrixRelationHandler()
-        self._envelope_handler = MatrixMetadataEnvelope
+        # Peer-relay trust gate: exact validated user IDs, and the bounded
+        # warning throttle keyed by (sender, reason).
+        self._trusted_relays = frozenset(config.trusted_relays)
+        self._relay_claim_warnings = PeerRelayWarningLimiter()
         self._started: bool = False
         self._starting: bool = False
         self._adapter_start_epoch: float | None = None
@@ -353,6 +368,9 @@ class MatrixAdapter(AdapterContract):
         self._inbound_filtered_encryption_policy: int = 0
         self._inbound_suppressed_startup: int = 0
         self._inbound_suppressed_stale: int = 0
+        # Peer-relay trust gate counters
+        self._inbound_filtered_untrusted_relay: int = 0
+        self._inbound_filtered_invalid_relay_envelope: int = 0
         # Attachment transfer diagnostics
         self._inbound_attachment_retained: int = 0
         self._inbound_attachment_unavailable: int = 0
@@ -420,6 +438,10 @@ class MatrixAdapter(AdapterContract):
         self._inbound_filtered_encryption_policy = 0
         self._inbound_suppressed_startup = 0
         self._inbound_suppressed_stale = 0
+        # Peer-relay trust gate counters — reset on start
+        self._inbound_filtered_untrusted_relay = 0
+        self._inbound_filtered_invalid_relay_envelope = 0
+        self._relay_claim_warnings = PeerRelayWarningLimiter()
         # Attachment transfer diagnostics — reset on start
         self._inbound_attachment_retained = 0
         self._inbound_attachment_unavailable = 0
@@ -1495,9 +1517,19 @@ class MatrixAdapter(AdapterContract):
         into a canonical event and publishes it into the framework's
         inbound stream.  Self-messages (where the sender matches
         ``config.user_id``) are suppressed to prevent echo loops.
-        Events carrying a MEDRE metadata envelope whose
-        ``source_adapter`` equals this adapter's ID are also suppressed
-        as loop-origin hints.
+
+        The peer-relay trust gate runs after self-message suppression
+        and before decode: a message carrying the reserved ``medre``
+        content namespace is admitted only when its wire sender is
+        listed in ``config.trusted_relays``.  An unlisted sender's
+        envelope-carrying message is dropped and counted; a listed
+        sender's malformed, unsupported, or incoherent envelope is
+        dropped and counted under a separate reason.  Messages without
+        the namespace are never gated.  Among admitted envelopes, one
+        whose ``source_adapter`` equals this adapter's ID is suppressed
+        as a loop-origin hint, and only from this adapter's own account
+        or a listed peer — a forged hint from an unlisted sender cannot
+        cause a silent drop.
 
         Parameters
         ----------
@@ -1613,16 +1645,112 @@ class MatrixAdapter(AdapterContract):
             )
             return
 
+        # Peer-relay trust gate: this adapter trusts no other relays or
+        # bridges unless they are listed in trusted_relays.  Detection is a
+        # raw content-namespace membership test placed BEFORE decode, so a
+        # malformed or unsupported envelope can never pass through as
+        # ordinary text.  Ordinary Matrix messages without the namespace are
+        # never gated, in any configuration.  A plain return, never a raise,
+        # so the SDK consumes the event and the durable sync checkpoint
+        # keeps advancing.
+        source = event.get("source")
+        source = source if isinstance(source, dict) else {}
+        event_type = event.get("event_type")
+        if not isinstance(event_type, str) or not event_type.strip():
+            event_type = source.get("type")
+        relation = extract_matrix_relation(source, event_type)
+        claims = tuple(
+            layer
+            for layer in matrix_content_layers(source, relation)
+            if carries_medre_content(layer)
+        )
+        relay_metadata: dict[str, object] | None = None
+        if claims:
+            event_id = str(event.get("event_id", "") or "")
+            if sender not in self._trusted_relays:
+                self._inbound_filtered_untrusted_relay += 1
+                if self._relay_claim_warnings.should_warn(
+                    sender, "untrusted", self._clock()
+                ):
+                    self.ctx.logger.warning(
+                        "MatrixAdapter %s: dropped MEDRE envelope from untrusted "
+                        "sender %s in room %s (event %s); claimed provenance is "
+                        "not authenticated. Add the exact Matrix user ID %s to "
+                        "trusted_relays to accept relay traffic from this peer",
+                        self.adapter_id,
+                        sender,
+                        room_id,
+                        event_id,
+                        sender,
+                    )
+                else:
+                    self.ctx.logger.debug(
+                        "MatrixAdapter %s: dropped repeated untrusted MEDRE "
+                        "envelope from sender %s in room %s (event %s)",
+                        self.adapter_id,
+                        sender,
+                        room_id,
+                        event_id,
+                    )
+                return
+            try:
+                # Validate every claim, including one shadowed by a replacement.
+                # Only the final (effective) claim participates in the loop hint.
+                for claim in claims:
+                    relay_metadata = matrix_relay_metadata(claim)
+                    if relay_metadata is None:
+                        break
+                coherent = relay_metadata is not None
+            except Exception:
+                # Hostile wire content must fail closed into the drop path,
+                # never break the sync callback; exception text can contain
+                # attacker-supplied data and is never logged.
+                coherent = False
+            if not coherent:
+                self._inbound_filtered_invalid_relay_envelope += 1
+                if self._relay_claim_warnings.should_warn(
+                    sender, "invalid", self._clock()
+                ):
+                    self.ctx.logger.warning(
+                        "MatrixAdapter %s: dropped malformed or unsupported "
+                        "MEDRE envelope from trusted sender %s in room %s "
+                        "(event %s); check the peer relay's version",
+                        self.adapter_id,
+                        sender,
+                        room_id,
+                        event_id,
+                    )
+                else:
+                    self.ctx.logger.debug(
+                        "MatrixAdapter %s: dropped repeated invalid MEDRE "
+                        "envelope from sender %s in room %s (event %s)",
+                        self.adapter_id,
+                        sender,
+                        room_id,
+                        event_id,
+                    )
+                return
+
         try:
             canonical = self._codec.decode(event, room_id=room_id)
 
             # MEDRE-origin loop hint suppression: if the event carries a
             # MEDRE envelope whose source_adapter matches this adapter,
-            # skip publishing to prevent echo loops.  Missing or corrupt
-            # envelopes are tolerated (accepted normally).
-            content = (event.get("source") or {}).get("content", {})
-            envelope = self._envelope_handler.from_content(content)
-            if envelope is not None and envelope.source_adapter == self.adapter_id:
+            # skip publishing to prevent echo loops.  The hint is only an
+            # unauthenticated claim, so it suppresses solely when the wire
+            # sender is this adapter's own account or a listed trusted
+            # peer — a forged hint from an unlisted sender cannot cause a
+            # silent drop (the gate has already dropped that sender's
+            # envelope-carrying message before decode).
+            envelope = (
+                relay_metadata.get("medre_envelope")
+                if relay_metadata is not None
+                else None
+            )
+            if (
+                isinstance(envelope, dict)
+                and envelope.get("source_adapter") == self.adapter_id
+            ):
                 self._inbound_suppressed_envelope += 1
                 self.ctx.logger.debug(
                     "MatrixAdapter %s: suppressing MEDRE-origin event "
@@ -1908,7 +2036,12 @@ class MatrixAdapter(AdapterContract):
 
         Includes session diagnostics plus adapter-level fields.
         No access tokens, room keys, session IDs, user secrets,
-        or room-name dumps.
+        or room-name dumps.  ``trusted_relay_count`` reports only how
+        many peer relays are configured, never their user IDs.
+        ``inbound_suppressed_envelope`` counts own-adapter envelopes
+        suppressed from this adapter's own account or a listed peer —
+        a forged hint from an unlisted sender never reaches this
+        counter, because the trust gate drops that sender first.
         """
         if self._session is not None:
             diag = self._session.diagnostics()
@@ -2011,6 +2144,14 @@ class MatrixAdapter(AdapterContract):
                 ),
                 "inbound_suppressed_startup": self._inbound_suppressed_startup,
                 "inbound_suppressed_stale": self._inbound_suppressed_stale,
+                # Peer-relay trust gate (counts only; never relay IDs)
+                "trusted_relay_count": len(self._config.trusted_relays),
+                "inbound_filtered_untrusted_relay": (
+                    self._inbound_filtered_untrusted_relay
+                ),
+                "inbound_filtered_invalid_relay_envelope": (
+                    self._inbound_filtered_invalid_relay_envelope
+                ),
                 # Attachment transfer diagnostics
                 "inbound_attachment_retained": self._inbound_attachment_retained,
                 "inbound_attachment_unavailable": (
@@ -2101,6 +2242,14 @@ class MatrixAdapter(AdapterContract):
             ),
             "inbound_suppressed_startup": self._inbound_suppressed_startup,
             "inbound_suppressed_stale": self._inbound_suppressed_stale,
+            # Peer-relay trust gate (counts only; never relay IDs)
+            "trusted_relay_count": len(self._config.trusted_relays),
+            "inbound_filtered_untrusted_relay": (
+                self._inbound_filtered_untrusted_relay
+            ),
+            "inbound_filtered_invalid_relay_envelope": (
+                self._inbound_filtered_invalid_relay_envelope
+            ),
             # Attachment transfer diagnostics
             "inbound_attachment_retained": self._inbound_attachment_retained,
             "inbound_attachment_unavailable": self._inbound_attachment_unavailable,

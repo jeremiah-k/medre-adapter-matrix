@@ -63,7 +63,7 @@ class MatrixMetadataEnvelope:
 
     def __post_init__(self) -> None:
         if (
-            isinstance(self.schema_version, bool)
+            type(self.schema_version) is not int
             or self.schema_version != MATRIX_METADATA_ENVELOPE_SCHEMA_VERSION
         ):
             raise ValueError(
@@ -97,7 +97,7 @@ class MatrixMetadataEnvelope:
 
         schema_version = envelope_data.get("schema_version")
         if (
-            isinstance(schema_version, bool)
+            type(schema_version) is not int
             or schema_version != MATRIX_METADATA_ENVELOPE_SCHEMA_VERSION
         ):
             return None
