@@ -7,8 +7,7 @@ when its wire sender is exactly one of the configured entries. Sender
 identity is the event's wire sender, matched by exact string equality with
 no case folding and no wildcard expansion; an entry MUST be a full Matrix
 user ID (leading `@`, nonempty user and server separated by `:`, no whitespace,
-no `*`). Configuration
-validation MUST reject any other shape.
+no `*`). Configuration validation MUST reject any other shape.
 
 The gate decision MUST precede decoding and MUST be derived from raw event
 content alone, so a corrupt or unsupported-version envelope cannot pass

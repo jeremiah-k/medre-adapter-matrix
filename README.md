@@ -317,8 +317,7 @@ embedded provenance as an untrusted claim. Configure the trust list on both
 sides: list the MMRelay account under this adapter's `trusted_relays` and
 have its operator list this bot's Matrix user ID under `matrix.trusted_relays`.
 Without this configuration, envelope-carrying peer messages are dropped.
-MMRelay's
-[shared-rooms guide](https://github.com/jeremiah-k/meshtastic-matrix-relay/blob/main/docs/SHARED_ROOMS.md)
+MMRelay's [shared-rooms guide](https://github.com/jeremiah-k/meshtastic-matrix-relay/blob/main/docs/SHARED_ROOMS.md)
 documents the drops and warnings that decision produces. The MEDRE
 walkthrough — verification in both directions, what MEDRE ignores, privacy
 notes, and limitations — is
@@ -330,9 +329,10 @@ in the core docs.
 The adapter trusts no other relays or bridges by default. Any allowlisted
 message carrying the reserved `medre` key in outer content or a valid edit's
 `m.new_content` is dropped unless its sender is listed in `trusted_relays`;
-ordinary Matrix messages without a consumed envelope are never gated. Add the exact Matrix user ID of the
-peer relay — starting with `@`, containing `:`, no wildcards — and its
-envelopes pass the gate:
+ordinary Matrix messages without the reserved key in consumed content are
+never gated. Add the exact Matrix user ID of the peer relay — starting with
+`@`, with a nonempty user and server separated by `:`, no wildcards — and
+its coherent envelopes pass the gate:
 
 ```yaml
 adapters:
@@ -346,8 +346,8 @@ adapters:
 A listed relay's malformed or unsupported envelope is also dropped, even if
 an edit shadows it with a valid replacement, with a separate counter and a
 warning to check the peer relay's version. The effective envelope supplies
-only the loop-origin hint. Drops are
-counted and rate-limited warnings name the sender, room, and event; claim
+only the loop-origin hint. Drops are counted and rate-limited warnings name
+the sender, room, and event; claim
 contents are never logged. Listing a relay only admits its envelopes — an
 embedded claim never grants authority, and `medre diagnostics` reports the
 configured relay count, never the IDs. See the
