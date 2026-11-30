@@ -2,6 +2,8 @@
 
 The Matrix adapter for MEDRE.
 
+Use the [Matrix setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/matrix.md) to prepare and test the connection.
+
 ## Install
 
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install
@@ -37,7 +39,6 @@ allowlist:
 adapters:
   matrix:
     bridge:
-      adapter_kind: real
       encryption_mode: e2ee_required
       room_allowlist: ["!abc123:localhost"]
 routes: {}
@@ -338,7 +339,6 @@ its coherent envelopes pass the gate:
 adapters:
   matrix:
     bridge:
-      adapter_kind: real
       room_allowlist: ["!abc123:localhost"]
       trusted_relays: ["@mmrelay-bot:example.org"]
 ```
