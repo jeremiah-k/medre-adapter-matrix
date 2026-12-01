@@ -1,4 +1,4 @@
-"""Default visible attribution brackets full sender origin in Matrix bodies."""
+"""Default visible attribution tags the origin and names the full sender."""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -51,7 +51,8 @@ def renderer(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "origin,prefix", [("Forx", "[❄️BobSmith🏂/Forx]: "), ("", "[❄️BobSmith🏂]: ")]
+    "origin,prefix",
+    [("Forx", "[MT] ❄️BobSmith🏂/Forx: "), ("", "[MT] ❄️BobSmith🏂: ")],
 )
 async def test_default_preserves_full_sender_origin_and_html(renderer, origin, prefix):
     event = message(
@@ -99,3 +100,34 @@ async def test_explicit_prefix_and_disable_override_automatic(
         ),
     )
     assert result.payload["_matrix_operation"]["content"]["body"] == expected
+
+
+@pytest.mark.parametrize(
+    "platform,prefix",
+    [
+        (None, "River: "),
+        ("matrix", "River: "),
+        ("simplexchat", "[SC] River/AptMesh: "),
+    ],
+)
+async def test_default_prefix_uses_projected_platform(
+    renderer, monkeypatch, platform, prefix
+):
+    monkeypatch.setattr(
+        "medre.adapters.matrix.renderer.project_source_fields",
+        lambda *a, **kw: {
+            "source_sender_label": "River",
+            "source_platform": platform,
+        },
+    )
+    result = await renderer.render(
+        message({}),
+        RenderingContext(
+            target_adapter="target",
+            target_platform="matrix",
+            delivery_strategy="direct",
+            source_origin_label="AptMesh",
+        ),
+    )
+    content = result.payload["_matrix_operation"]["content"]
+    assert content["body"] == prefix + "Testing from medre"

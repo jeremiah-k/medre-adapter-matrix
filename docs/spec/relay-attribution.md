@@ -1,9 +1,15 @@
 # Matrix relay attribution
 
-An omitted or null `relay_prefix` selects automatic attribution. Outbound text
-uses `"[{sender}/{origin_label}]: "` when a source origin label is available and
-`"[{sender}]: "` otherwise. The full sender name is preserved. Unavailable names
-fall back to native sender identity. Nonprintable names use the identity fallback.
+An omitted or null `relay_prefix` selects composed attribution. Foreign
+sources use `"[origin_code] sender/origin_label: "` — the origin code of
+the source transport (`MA` Matrix, `BC` Bitchat, `TG` Telegram,
+`DS` Discord, `MC` MeshCore, `MT` Meshtastic, `LX` LXMF, `XM` XMPP,
+`SC` SimpleX, `CM` Chatmail) with the resolved origin label after a
+slash; a missing origin label omits the `/origin_label` segment
+(`"[BC] win10: "`). The same transport and sources with no projected
+platform use `"{sender}: "`. The full sender name is preserved.
+Unavailable names fall back to native sender identity. Nonprintable
+names use the identity fallback.
 
 A configured string MUST take precedence; `relay_prefix: ""` MUST disable the
 prefix. The same visible attribution MUST appear in plain and HTML bodies, with

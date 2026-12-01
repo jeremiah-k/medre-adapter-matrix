@@ -36,7 +36,7 @@ _ROOM = "!room:example.org"
 
 def _renderer_with_auto_prefix() -> MatrixRenderer:
     """Renderer with a target config whose default relay_prefix selects
-    automatic attribution (``[{sender}]: ``)."""
+    automatic attribution (untagged ``{sender}: `` for this unknown origin)."""
     return MatrixRenderer(
         configs={
             _TARGET: MatrixConfig(_TARGET, "https://example.org", "@relay:example.org")
@@ -110,14 +110,14 @@ def _assert_described_emote(result, sender: str, key: str = "👍") -> None:
     assert content["msgtype"] == "m.emote"
     body = content["body"]
     # The attribution prefix names the reacting source user.
-    assert body.startswith(f"\n [{sender}]: reacted {key} to")
+    assert body.startswith(f"\n {sender}: reacted {key} to")
     # Exactly one intentional leading newline.
     assert len(body) - len(body.lstrip("\n")) == 1
     # The bounded target preview is quoted.
     assert 'to "hello mesh world"' in body
     # The HTML body encodes the single break via its <p> boundary only.
     assert content["formatted_body"] == (
-        f'<p>[{sender}]: reacted {key} to "hello mesh world"</p>'
+        f'<p>{sender}: reacted {key} to "hello mesh world"</p>'
     )
 
 
@@ -177,7 +177,7 @@ async def test_three_mesh_users_same_key_produce_three_distinct_messages() -> No
     # Three distinct delivered messages — no collapse.
     assert len(set(bodies)) == 3
     for sender, body in zip(senders, bodies, strict=True):
-        assert body.startswith(f"\n [{sender}]: reacted 👍 to")
+        assert body.startswith(f"\n {sender}: reacted 👍 to")
 
 
 async def test_unobserved_target_without_enrichment_names_an_earlier_message() -> None:
@@ -192,7 +192,7 @@ async def test_unobserved_target_without_enrichment_names_an_earlier_message() -
     result = await renderer.render(event, _ctx("direct"))
 
     body = result.payload["_matrix_operation"]["content"]["body"]
-    assert body.startswith("\n [alice-mesh]: reacted 👍 to an earlier message")
+    assert body.startswith("\n alice-mesh: reacted 👍 to an earlier message")
     assert '""' not in body
 
 
@@ -305,9 +305,9 @@ async def test_described_reaction_without_budgets_keeps_full_body(
         "strategy_fallback_text" if delivery_strategy == "fallback_text" else None
     )
     assert "original_length" not in result.metadata
-    assert content["body"].startswith("\n [alice-mesh]: reacted 🔥🔥<& to")
+    assert content["body"].startswith("\n alice-mesh: reacted 🔥🔥<& to")
     assert content["formatted_body"].startswith(
-        "<p>[alice-mesh]: reacted 🔥🔥&lt;&amp; to"
+        "<p>alice-mesh: reacted 🔥🔥&lt;&amp; to"
     )
 
 
