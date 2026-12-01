@@ -79,6 +79,38 @@ _MEDIA_MSGTYPE_BY_KIND: dict[str, str] = {
 # Stable non-success reason for rejected media edits (input or target).
 _MEDIA_EDIT_UNSUPPORTED = "attachment_edit_unsupported"
 
+# Origin codes by source platform. The tag names the ORIGIN transport of
+# a relayed message: ``[BC]`` marks a Bitchat source even on a Matrix
+# target.
+_ORIGIN_CODES: dict[str, str] = {
+    "matrix": "MA",
+    "bitchat": "BC",
+    "telegram": "TG",
+    "discord": "DS",
+    "meshcore": "MC",
+    "meshtastic": "MT",
+    "lxmf": "LX",
+    "xmpp": "XM",
+    "simplexchat": "SC",
+    "chatmail": "CM",
+}
+
+
+def _composed_default_template(attr: RelayAttribution) -> str:
+    """Pick the default attribution template from projected origin data.
+
+    Foreign sources carry the origin-code tag and the ``/{origin_label}``
+    segment when a label resolved; the same transport and unknown origins
+    render the untagged sender.
+    """
+    platform = attr.source_platform
+    code = _ORIGIN_CODES.get(platform) if platform is not None else None
+    if code is None or platform == "matrix":
+        return "{sender}: "
+    if attr.source_origin_label:
+        return f"[{code}] {{sender}}/{{origin_label}}: "
+    return f"[{code}] {{sender}}: "
+
 
 class MatrixNativeMutationError(RuntimeError):
     """Fail-close signal: an unauthorized native mutation reached rendering.
@@ -652,11 +684,7 @@ class MatrixRenderer:
                     or event.source_adapter
                 )
             attr = replace(attr, source_sender_label=sender)
-            template = (
-                "[{sender}/{origin_label}]: "
-                if attr.source_origin_label
-                else "[{sender}]: "
-            )
+            template = _composed_default_template(attr)
         fmt_result = format_checked_relay_prefix(template, attr)
 
         if fmt_result.formatting_error:

@@ -5,9 +5,12 @@ reply resolution; delivery contract; and nio response hardening.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import sys
 from datetime import datetime, timezone
+from importlib.util import resolve_name
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -394,36 +397,34 @@ class TestMatrixBoundaryCrossImports:
             "medre.adapters.matrix.errors",
         ]
     )
-    def matrix_module_file(self, request) -> str:
-        """Parametrized fixture yielding the file path of each Matrix module."""
+    def matrix_module_source(self, request) -> tuple[Path, str]:
+        """Yield each Matrix module's file path and package."""
         import importlib
 
         mod = importlib.import_module(request.param)
         assert mod.__file__ is not None
-        return mod.__file__
+        assert mod.__package__ is not None
+        return Path(mod.__file__), mod.__package__
 
-    def test_no_meshtastic_import(self, matrix_module_file: str) -> None:
-        with open(matrix_module_file) as fh:
-            for i, line in enumerate(fh, 1):
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                assert not (
-                    stripped.startswith("from medre.adapters.meshtastic")
-                    or stripped.startswith("import medre.adapters.meshtastic")
-                ), f"{matrix_module_file}:{i} imports meshtastic: {stripped}"
-
-    def test_no_meshcore_import(self, matrix_module_file: str) -> None:
-        with open(matrix_module_file) as fh:
-            source = fh.read()
-        assert (
-            "meshcore" not in source.lower()
-        ), f"{matrix_module_file} references meshcore"
-
-    def test_no_lxmf_import(self, matrix_module_file: str) -> None:
-        with open(matrix_module_file) as fh:
-            source = fh.read()
-        assert "lxmf" not in source.lower(), f"{matrix_module_file} references lxmf"
+    @pytest.mark.parametrize("transport", ["meshtastic", "meshcore", "lxmf"])
+    def test_no_peer_adapter_import(
+        self, matrix_module_source: tuple[Path, str], transport: str
+    ) -> None:
+        path, package = matrix_module_source
+        prefix = f"medre.adapters.{transport}"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = resolve_name("." * node.level + (node.module or ""), package)
+                names = [module] + [f"{module}.{alias.name}" for alias in node.names]
+            else:
+                continue
+            for name in names:
+                assert name != prefix and not name.startswith(
+                    prefix + "."
+                ), f"{path}:{node.lineno} imports {name}"
 
 
 class TestMatrixCodecBoundaryMethods:
