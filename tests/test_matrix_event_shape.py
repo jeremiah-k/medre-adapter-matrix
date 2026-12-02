@@ -373,7 +373,23 @@ def test_resolved_media_msgtype_drives_descriptor_when_content_omits_msgtype() -
         "kind": "image",
         "encrypted": False,
         "mxc_uri": "mxc://example/media",
+        "filename": "photo.jpg",
     }
+
+
+@pytest.mark.parametrize("msgtype", sorted(MEDIA_MSGTYPES))
+@pytest.mark.parametrize("original", ["original.bin", " café.bin "])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_media_filename_does_not_consume_a_distinct_caption(
+    msgtype, original, explicit
+):
+    body = "a media caption" if explicit else original
+    content = {"msgtype": msgtype, "body": body, "url": "mxc://example/media"}
+    if explicit:
+        content["filename"] = original
+    event = MatrixCodec("matrix-1", _config()).decode(_event(content=content))
+    assert _matrix_data(event)["media"]["filename"] == original
+    assert event.payload["body"] == body
 
 
 def test_media_descriptor_omits_negative_measurements() -> None:
@@ -445,6 +461,7 @@ def test_matrix_media_descriptor_is_transport_owned_and_key_safe() -> None:
         "kind": "image",
         "encrypted": True,
         "mxc_uri": "mxc://example/media",
+        "filename": "photo.jpg",
         "mime_type": "image/jpeg",
         "size_bytes": 1234,
         "width": 640,
