@@ -43,6 +43,11 @@ def _nonempty_str(value: object) -> str | None:
     return value or None
 
 
+def _nonblank_filename(value: object) -> str | None:
+    """Preserve filename identity while refusing whitespace-only values."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _optional_int(value: object) -> int | None:
     """Return a schema-safe nonnegative integer, excluding booleans."""
     if isinstance(value, bool):
@@ -154,7 +159,7 @@ def matrix_media_descriptor(
         "encrypted": encrypted,
     }
     # Matrix media without an explicit filename carries it in body.
-    filename = _nonempty_str(content.get("filename")) or _nonempty_str(
+    filename = _nonblank_filename(content.get("filename")) or _nonblank_filename(
         content.get("body")
     )
 
@@ -190,7 +195,7 @@ def attachment_candidate_from_matrix_media(
         return None
     return AttachmentDescriptor(
         kind=kind,
-        filename=_nonempty_str(media.get("filename")),
+        filename=_nonblank_filename(media.get("filename")),
         mime_type=_nonempty_str(media.get("mime_type")),
         size_bytes=_optional_int(media.get("size_bytes")),
         width=_optional_int(media.get("width")),
