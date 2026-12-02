@@ -68,3 +68,8 @@ and one delete relation. A missing or mismatched mutation relation MUST fail
 closed before constructing an operation, even when a supplied target is owned.
 Explicit text-fallback delivery continues to describe the event without a native
 mutation.
+
+An empty prepared body stays empty. Plain text, degraded relations, thread text,
+captions, and described reactions MUST retain at least one complete code point
+of their prepared body when limited by destination budgets. A renderer MUST
+refuse a nonempty body that cannot meet that requirement.

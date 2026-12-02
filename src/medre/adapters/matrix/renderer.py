@@ -406,10 +406,11 @@ class MatrixRenderer:
         # Apply relay prefix for mesh→Matrix direction (skip for reactions;
         # reactions produce their own prefix in the described emote body).
         reaction_prefix_meta: dict[str, object] = {}
+        body_offset = 0
         if _is_reaction:
             prefix_meta: dict[str, object] = {}
         else:
-            body, prefix_meta = self._apply_matrix_relay_prefix(
+            body, prefix_meta, body_offset = self._apply_matrix_relay_prefix(
                 event, body, target_adapter, ctx
             )
 
@@ -445,7 +446,7 @@ class MatrixRenderer:
                 }
 
         elif selected_reaction is not None:
-            reaction_prefix_meta = self._render_reaction(
+            reaction_prefix_meta, body_offset = self._render_reaction(
                 selected_reaction,
                 content,
                 target_adapter,
@@ -458,7 +459,7 @@ class MatrixRenderer:
             described_body = content["body"]
             assert isinstance(described_body, str)
             bounded_body, truncated, truncation_meta = self._bound_rendered_body(
-                described_body, ctx
+                described_body, ctx, body_offset=body_offset
             )
             content["body"] = bounded_body
             # The first two characters are the emote's presentation break
@@ -468,7 +469,7 @@ class MatrixRenderer:
 
         if not _is_reaction:
             bounded_body, truncated, truncation_meta = self._bound_rendered_body(
-                body, ctx
+                body, ctx, body_offset=body_offset
             )
             if truncated:
                 content["body"] = bounded_body
@@ -506,7 +507,7 @@ class MatrixRenderer:
 
     @staticmethod
     def _bound_rendered_body(
-        body: str, ctx: RenderingContext
+        body: str, ctx: RenderingContext, *, body_offset: int | None = None
     ) -> tuple[str, bool, dict[str, object]]:
         """Limit the final wire body by characters, then by UTF-8 bytes.
 
@@ -523,6 +524,8 @@ class MatrixRenderer:
                 body, max_text_bytes=ctx.max_text_bytes
             )
             truncated = truncated or byte_truncated
+        if body_offset is not None and len(body) <= body_offset < original_length:
+            raise ValueError("Matrix text budget leaves no room for the message body")
         metadata: dict[str, object] = {}
         if truncated:
             metadata.update(
@@ -553,13 +556,15 @@ class MatrixRenderer:
 
         # Apply relay prefix for mesh→Matrix direction BEFORE truncation
         # so that the final body (prefix + text) respects the text budget.
-        body, prefix_meta = self._apply_matrix_relay_prefix(
+        body, prefix_meta, body_offset = self._apply_matrix_relay_prefix(
             event, degraded_text, ctx.target_adapter, ctx
         )
 
         # Limit the final body after adding attribution, just as for
         # described reaction emotes.
-        body, truncated, truncation_meta = self._bound_rendered_body(body, ctx)
+        body, truncated, truncation_meta = self._bound_rendered_body(
+            body, ctx, body_offset=body_offset
+        )
 
         content: dict[str, object] = {
             "msgtype": "m.text",
@@ -648,6 +653,9 @@ class MatrixRenderer:
         if fmt_result.formatting_error:
             raise ValueError(f"Invalid relay_prefix: {fmt_result.formatting_error}")
 
+        if not fmt_result.template_used:
+            return "", {}
+
         formatter_meta: dict[str, object] = {
             "relay_prefix_template": fmt_result.template_used,
             "relay_prefix_rendered": fmt_result.rendered_prefix,
@@ -669,7 +677,7 @@ class MatrixRenderer:
         target_adapter: str,
         event: CanonicalEvent,
         ctx: RenderingContext | None = None,
-    ) -> dict[str, object]:
+    ) -> tuple[dict[str, object], int]:
         """Render a reaction relation into a described ``m.emote`` message.
 
         Every delivered reaction crosses a network boundary and is
@@ -687,7 +695,7 @@ class MatrixRenderer:
         The canonical ``rel.target_event_id`` is **never** used as a
         Matrix event ID — it is an internal MEDRE canonical ID.
 
-        Returns the reaction prefix metadata (prefix diagnostics).  The
+        Return the prefix diagnostics and the start of the reaction text.  The
         message is always emitted with event type ``m.room.message``.
         """
         description = describe_reaction(rel)
@@ -700,12 +708,10 @@ class MatrixRenderer:
         # and tabs in the configured template are preserved.
         prefix = prefix.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
-        if not prefix or not prefix.strip():
-            visible_body = description
-        elif prefix[-1].isspace():
-            visible_body = f"{prefix}{description}"
-        else:
-            visible_body = f"{prefix} {description}"
+        prefix = prefix.lstrip()
+        if prefix and not prefix[-1].isspace():
+            prefix += " "
+        visible_body = prefix + description
 
         # Exactly one intentional leading newline separates the reacted
         # wording from the emote sender prefix in plain-text clients
@@ -717,12 +723,12 @@ class MatrixRenderer:
         # boundary; deriving a <br/> from the newline stacked a second
         # blank line, while removing the newline entirely lost the
         # intended separation for text clients.
-        visible_body = visible_body.strip()
+        visible_body = visible_body.rstrip()
         content["msgtype"] = "m.emote"
         content["body"] = f"\n {visible_body}"
         content["formatted_body"] = self._text_to_html(visible_body)
 
-        return reaction_prefix_meta
+        return reaction_prefix_meta, 2 + len(prefix)
 
     # ------------------------------------------------------------------
     # Native thread / edit / delete rendering
@@ -868,10 +874,12 @@ class MatrixRenderer:
         caption = compose_relation_text(
             _reply_first(event), caption, represented=represented
         )
-        caption, prefix_meta = self._apply_matrix_relay_prefix(
+        caption, prefix_meta, body_offset = self._apply_matrix_relay_prefix(
             event, caption, target_adapter, ctx
         )
-        caption, truncated, truncation_meta = self._bound_rendered_body(caption, ctx)
+        caption, truncated, truncation_meta = self._bound_rendered_body(
+            caption, ctx, body_offset=body_offset
+        )
         template["body"] = caption
 
         metadata = self._finalize_send_content(event, ctx, template)
@@ -953,11 +961,13 @@ class MatrixRenderer:
             represented=(thread_rel,)
             + ((reply_rel,) if parent_id and reply_rel is not None else ()),
         )
-        body, prefix_meta = self._apply_matrix_relay_prefix(
+        body, prefix_meta, body_offset = self._apply_matrix_relay_prefix(
             event, body, target_adapter, ctx
         )
 
-        body, truncated, truncation_meta = self._bound_rendered_body(body, ctx)
+        body, truncated, truncation_meta = self._bound_rendered_body(
+            body, ctx, body_offset=body_offset
+        )
         content: dict[str, object] = {
             "msgtype": "m.text",
             "body": body,
@@ -1009,11 +1019,13 @@ class MatrixRenderer:
         body = compose_relation_text(
             _reply_first(event), source_text(event.payload), represented=represented
         )
-        body, prefix_meta = self._apply_matrix_relay_prefix(
+        body, prefix_meta, body_offset = self._apply_matrix_relay_prefix(
             event, body, target_adapter, ctx
         )
 
-        body, truncated, truncation_meta = self._bound_rendered_body(body, ctx)
+        body, truncated, truncation_meta = self._bound_rendered_body(
+            body, ctx, body_offset=body_offset
+        )
         content: dict[str, object] = {
             "msgtype": "m.text",
             "body": body,
@@ -1111,7 +1123,7 @@ class MatrixRenderer:
             _reply_first(event), source_text(event.payload), represented=(edit_rel,)
         )
         # Exactly one relay attribution: applied once to the new body.
-        new_body, prefix_meta = self._apply_matrix_relay_prefix(
+        new_body, prefix_meta, _ = self._apply_matrix_relay_prefix(
             event, new_text, target_adapter, ctx
         )
         fallback_body = f"* {new_body}"
@@ -1278,7 +1290,7 @@ class MatrixRenderer:
         body: str,
         target_adapter: str = "",
         ctx: RenderingContext | None = None,
-    ) -> tuple[str, dict[str, object]]:
+    ) -> tuple[str, dict[str, object], int]:
         """Prepend the configured relay prefix template to *body*.
 
         Uses the shared generic attribution builder and safe prefix formatter
@@ -1291,13 +1303,14 @@ class MatrixRenderer:
         ``{sender_id}``, ``{origin_label}``, ``{platform}``, ``{channel}``,
         ``{route_id}``).
 
-        Returns a ``(prefixed_body, formatter_meta)`` tuple.
-        ``formatter_meta`` is empty when no prefix is configured or a
-        formatting exception occurred; otherwise it contains diagnostic
+        Return the prefixed body, diagnostics, and its original text offset.
+        Formatter metadata is empty when no template applies and contains diagnostic
         keys from :class:`PrefixFormatterResult`.
         """
+        if not body:
+            return body, {}, 0
         prefix, metadata = self._format_matrix_prefix(event, target_adapter, ctx)
-        return f"{prefix}{body}", metadata
+        return f"{prefix}{body}", metadata, len(prefix)
 
 
 def build_matrix_renderer(
