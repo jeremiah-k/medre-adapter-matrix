@@ -52,6 +52,11 @@ relation ownership, native metadata, or delivery confirmation.
 
 ## Native text boundaries
 
+Matrix media ingress MUST preserve an explicit filename independently of
+the body. For an image, audio, video, or file message without an explicit
+filename, the native body supplies the filename. A distinct body paired
+with an explicit filename remains the caption.
+
 Media captions MUST describe relations that are not represented by native fields
 before final text-budget enforcement. Truncating a caption MUST NOT alter the
 retained content reference or filename metadata.

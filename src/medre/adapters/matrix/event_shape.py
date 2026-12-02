@@ -153,9 +153,10 @@ def matrix_media_descriptor(
         "kind": MEDIA_MSGTYPES[resolved],
         "encrypted": encrypted,
     }
-    filename = _nonempty_str(content.get("filename"))
-    if filename is None and resolved == "m.file":
-        filename = _nonempty_str(content.get("body"))
+    # Matrix media without an explicit filename carries it in body.
+    filename = _nonempty_str(content.get("filename")) or _nonempty_str(
+        content.get("body")
+    )
 
     values: tuple[tuple[str, object | None], ...] = (
         ("mxc_uri", mxc_uri),
