@@ -374,6 +374,23 @@ async def test_render_media_caption_falls_back_to_filename() -> None:
     assert template["body"] == "photo.png"
 
 
+async def test_caption_budget_cannot_leave_only_attribution() -> None:
+    cfg = MatrixConfig(
+        "mx", "https://example.org", "@relay:example.org", relay_prefix="[sender] "
+    )
+    renderer = MatrixRenderer(configs={"mx": cfg})
+    event = retained_media_event()
+    ctx = RenderingContext(
+        delivery_strategy="direct",
+        target_adapter="mx",
+        target_channel=ROOM_ID,
+        target_platform="matrix",
+        max_text_chars=len("[sender] "),
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await renderer.render(event, ctx)
+
+
 async def test_render_media_unavailable_descriptor_fails_closed() -> None:
     renderer = MatrixRenderer()
     unavailable = AttachmentDescriptor(

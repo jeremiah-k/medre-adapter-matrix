@@ -184,8 +184,9 @@ sent moments before startup still flow.
 
 ## Default relay attribution
 
-Matrix output defaults to `[sender/origin]: message`, preserving the full sender
-name. An absent origin renders `[sender]: message`. Set `relay_prefix: ""` to
+Known foreign sources render as `[CODE] sender/origin: message`. An absent
+origin label renders as `[CODE] sender: message`. Matrix and unknown sources
+render as `sender: message`. Set `relay_prefix: ""` to
 disable attribution or supply a custom generic template. Omitted/null selects
 the automatic policy. Attribution applies only to the text this adapter sends;
 a received message's authored body — including any prefix the originating relay

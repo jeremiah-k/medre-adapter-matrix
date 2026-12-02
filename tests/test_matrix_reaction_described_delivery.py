@@ -12,6 +12,7 @@ whose target resolves to a Matrix event ID owned by the destination.
 
 from __future__ import annotations
 
+from dataclasses import replace as replace_context
 from datetime import UTC, datetime
 
 import pytest
@@ -243,7 +244,7 @@ async def test_target_resolution_does_not_leak_into_described_content() -> None:
 @pytest.mark.parametrize("delivery_strategy", ["direct", "fallback_text"])
 @pytest.mark.parametrize(
     "max_text_chars,max_text_bytes",
-    [(32, None), (None, 30), (38, 30), (0, 0)],
+    [(32, None), (None, 30), (38, 30)],
 )
 async def test_described_reaction_respects_final_body_budgets(
     delivery_strategy, max_text_chars, max_text_bytes
@@ -288,6 +289,18 @@ async def test_described_reaction_respects_final_body_budgets(
     assert content["formatted_body"] == (
         "<p>" + escape(visible, quote=False).replace("\n", "<br/>") + "</p>"
     )
+
+
+@pytest.mark.parametrize("strategy", ["direct", "fallback_text"])
+async def test_reaction_budget_cannot_leave_only_emote_separator_and_prefix(strategy):
+    renderer = _renderer_with_auto_prefix()
+    event = _mesh_reaction("alice-mesh")
+    ctx = _ctx(strategy)
+    result = await renderer.render(event, ctx)
+    prefix = result.metadata["relay_prefix_rendered"]
+    limit = len(f"\n {prefix}".encode("utf-8"))
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await renderer.render(event, replace_context(ctx, max_text_bytes=limit))
 
 
 @pytest.mark.parametrize("delivery_strategy", ["direct", "fallback_text"])

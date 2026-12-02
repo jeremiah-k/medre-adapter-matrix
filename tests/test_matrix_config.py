@@ -745,7 +745,9 @@ def test_matrix_relay_prefix_bool_true_rejected(
         access_token="s3cret",
         relay_prefix=True,  # type: ignore[arg-type]
     )
-    with pytest.raises(MatrixConfigError, match="relay_prefix must be a str, got bool"):
+    with pytest.raises(
+        MatrixConfigError, match="relay_prefix must be a str or None, got bool"
+    ):
         config.validate()
 
 
@@ -764,7 +766,9 @@ def test_matrix_relay_prefix_bool_false_rejected(
         access_token="s3cret",
         relay_prefix=False,  # type: ignore[arg-type]
     )
-    with pytest.raises(MatrixConfigError, match="relay_prefix must be a str, got bool"):
+    with pytest.raises(
+        MatrixConfigError, match="relay_prefix must be a str or None, got bool"
+    ):
         config.validate()
 
 
@@ -781,7 +785,9 @@ def test_matrix_relay_prefix_int_rejected(monkeypatch: pytest.MonkeyPatch) -> No
         access_token="s3cret",
         relay_prefix=42,  # type: ignore[arg-type]
     )
-    with pytest.raises(MatrixConfigError, match="relay_prefix must be a str, got int"):
+    with pytest.raises(
+        MatrixConfigError, match="relay_prefix must be a str or None, got int"
+    ):
         config.validate()
 
 

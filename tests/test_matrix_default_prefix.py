@@ -131,3 +131,54 @@ async def test_default_prefix_uses_projected_platform(
     )
     content = result.payload["_matrix_operation"]["content"]
     assert content["body"] == prefix + "Testing from medre"
+
+
+@pytest.mark.parametrize("strategy", ["direct", "fallback_text"])
+async def test_utf8_budget_cannot_leave_only_attribution(renderer, strategy):
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await renderer.render(
+            message({}, text="🌍"),
+            RenderingContext(
+                target_adapter="target",
+                target_platform="matrix",
+                delivery_strategy=strategy,
+                max_text_bytes=len("[MT] ❄️BobSmith🏂: ".encode("utf-8")) + 1,
+            ),
+        )
+
+
+async def test_empty_body_cannot_become_attribution_only(renderer):
+    result = await renderer.render(
+        message({}, text=""),
+        RenderingContext(
+            target_adapter="target",
+            target_platform="matrix",
+            delivery_strategy="direct",
+        ),
+    )
+    assert result.payload["_matrix_operation"]["content"]["body"] == ""
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.matrix.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="meshtastic",
+            source_sender_label="\x07",
+        ),
+    )
+    result = await renderer.render(
+        message({}),
+        RenderingContext(
+            target_adapter="target",
+            target_platform="matrix",
+            delivery_strategy="direct",
+        ),
+    )
+    assert (
+        result.payload["_matrix_operation"]["content"]["body"] == "Testing from medre"
+    )
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
