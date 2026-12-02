@@ -185,7 +185,7 @@ class FakeMatrixAdapter(AdapterContract):
             adapter_id=self.adapter_id,
             platform=self.platform,
             role=self.role,
-            version="0.1.0",
+            version="0.3.1",
             capabilities=self._capabilities,
             health="healthy" if self._started else "unknown",
         )
