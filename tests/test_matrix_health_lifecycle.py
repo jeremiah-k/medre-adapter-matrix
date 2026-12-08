@@ -43,6 +43,7 @@ def _make_config(**overrides: Any) -> MatrixConfig:
         "user_id": "@bot:example.com",
         "access_token": "tok_health",
         "initial_sync_timeout_seconds": 0,
+        "encryption_mode": "plaintext",
     }
     defaults.update(overrides)
     return MatrixConfig(**defaults)

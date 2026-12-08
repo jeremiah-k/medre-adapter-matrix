@@ -101,8 +101,10 @@ class MatrixConfig:
     megolm_key_request_max_inflight:
         Maximum concurrent detached missing-room-key recovery tasks.
     encryption_mode:
-        Encryption policy: ``"plaintext"`` (default), ``"e2ee_required"``,
-        or ``"e2ee_optional"``.
+        Encryption policy: ``"e2ee_required"`` (default), ``"plaintext"``,
+        or ``"e2ee_optional"``.  ``"e2ee_required"`` fails startup closed
+        when the crypto backend or its store is unavailable; unencrypted
+        rooms keep working unless ``require_encrypted_rooms`` is ``True``.
     verification_policy:
         Peer-device trust policy for encrypted sends.  ``"permissive"``
         (default) preserves normal encrypted delivery without querying
@@ -138,7 +140,7 @@ class MatrixConfig:
     startup_backlog_suppress_seconds: float = 60.0
     megolm_key_request_rate_limit_per_minute: int = 30
     megolm_key_request_max_inflight: int = 4
-    encryption_mode: str = "plaintext"
+    encryption_mode: str = "e2ee_required"
     verification_policy: str = "permissive"
     require_encrypted_rooms: bool = False
     auto_join_rooms: tuple[str, ...] = ()

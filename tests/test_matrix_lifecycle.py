@@ -52,6 +52,7 @@ def _make_config(**overrides: Any) -> MatrixConfig:
         "homeserver": "https://matrix.example.com",
         "user_id": "@bot:example.com",
         "access_token": "tok_123",
+        "encryption_mode": "plaintext",
     }
     defaults.update(overrides)
     return MatrixConfig(**defaults)

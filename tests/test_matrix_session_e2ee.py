@@ -23,6 +23,7 @@ from medre_matrix_tests.helpers.matrix_session import (
 
 from medre.adapters.matrix.adapter import MatrixAdapter
 from medre.adapters.matrix.session import MatrixSession
+from medre.config.adapters.matrix import MatrixConfig
 
 # ===================================================================
 # TestMegolmEventHandling
@@ -121,6 +122,62 @@ class TestMegolmEventHandling:
                 assert "session_id" not in (session.last_crypto_error or "")
             finally:
                 await session.stop()
+        finally:
+            compat.HAS_E2EE = original
+
+
+# ===================================================================
+# TestDefaultEncryptionModeStartup
+# ===================================================================
+
+
+class TestDefaultEncryptionModeStartup:
+    """A config that omits encryption_mode starts on the encrypted path."""
+
+    @staticmethod
+    def _config() -> MatrixConfig:
+        """Build a valid config that omits encryption_mode entirely."""
+        return MatrixConfig(
+            adapter_id="matrix-test",
+            homeserver="https://matrix.example.com",
+            user_id="@bot:example.com",
+            access_token="tok_123",
+            store_path="/tmp/store",
+            device_id="DEV",
+        )
+
+    async def test_omitted_mode_takes_e2ee_required_startup(self, mock_nio) -> None:
+        """Omitting encryption_mode defaults to e2ee_required and enables crypto."""
+        import medre.adapters.matrix.compat as compat
+
+        original = compat.HAS_E2EE
+        try:
+            compat.HAS_E2EE = True
+            config = self._config()
+            assert config.encryption_mode == "e2ee_required"
+            session = MatrixSession(config)
+            try:
+                await session.start()
+                assert session.crypto_enabled is True
+                assert session.crypto_store_loaded is True
+            finally:
+                await session.stop()
+        finally:
+            compat.HAS_E2EE = original
+
+    async def test_omitted_mode_fails_closed_without_crypto_deps(
+        self, mock_nio
+    ) -> None:
+        """The e2ee_required default fails startup when the backend is absent."""
+        import medre.adapters.matrix.compat as compat
+        from medre.adapters.matrix.errors import MatrixConnectionError
+
+        original = compat.HAS_E2EE
+        try:
+            compat.HAS_E2EE = False
+            session = MatrixSession(self._config())
+            with pytest.raises(MatrixConnectionError, match="crypto dependencies"):
+                await session.start()
         finally:
             compat.HAS_E2EE = original
 

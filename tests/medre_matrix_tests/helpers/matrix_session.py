@@ -25,12 +25,19 @@ from medre.config.adapters.matrix import MatrixConfig
 
 
 def make_matrix_config(**overrides: Any) -> MatrixConfig:
-    """Build a MatrixConfig with sensible defaults."""
+    """Build a MatrixConfig with sensible defaults.
+
+    Session-level unit tests pin ``encryption_mode="plaintext"`` so they
+    exercise the classic plaintext path regardless of the package default;
+    the default-mode startup contract is covered in
+    ``test_matrix_session_e2ee.py::TestDefaultEncryptionModeStartup``.
+    """
     defaults: dict[str, Any] = {
         "adapter_id": "matrix-test",
         "homeserver": "https://matrix.example.com",
         "user_id": "@bot:example.com",
         "access_token": "tok_123",
+        "encryption_mode": "plaintext",
     }
     defaults.update(overrides)
     return MatrixConfig(**defaults)
