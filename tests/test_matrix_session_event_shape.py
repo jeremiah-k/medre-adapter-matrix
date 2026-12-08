@@ -22,6 +22,7 @@ def _config() -> MatrixConfig:
         homeserver="https://matrix.example.com",
         user_id="@bot:example.com",
         access_token="tok",
+        encryption_mode="plaintext",
     )
 
 

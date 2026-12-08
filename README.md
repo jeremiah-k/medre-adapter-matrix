@@ -44,10 +44,13 @@ adapters:
 routes: {}
 ```
 
-New private rooms and direct messages in Element are encrypted by default, so
-the example uses `e2ee_required`; `plaintext` is the option for an unencrypted
-room, and `e2ee_optional` falls back to plaintext when the crypto library does
-not load. In an encrypted room, `plaintext` cannot decrypt any message.
+`e2ee_required` is the default encryption mode, matching the encrypted-by-default
+private rooms and direct messages most clients create. With it the adapter
+can decrypt messages when it has the room keys. Rooms without encryption
+keep working unless `require_encrypted_rooms` is enabled. Use
+`encryption_mode: plaintext` for a bridge restricted to unencrypted rooms.
+The durable sync path requires the installed crypto backend in every mode,
+including `e2ee_optional` and `plaintext`.
 
 Supply account settings through MEDRE's environment overrides or the
 credential sidecar; the instance token matches `adapters.matrix.bridge`. Set

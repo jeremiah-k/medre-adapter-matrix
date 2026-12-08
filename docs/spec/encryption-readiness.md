@@ -4,6 +4,15 @@ A connected, authenticated and syncing session MUST NOT report healthy when
 configured encryption is inactive. e2ee_optional MAY retain unencrypted-room
 operation, but its health MUST be degraded while crypto is unavailable.
 
+`e2ee_required` is the default encryption mode: a configuration that omits
+`encryption_mode` starts on the encrypted path. `e2ee_required` startup MUST
+fail closed, with an actionable installation or configuration diagnosis, when
+the crypto backend is missing or the crypto subsystem does not activate, and
+MUST NOT fall back to unencrypted operation. `plaintext` remains an explicit
+opt-out for deployments that operate only in unencrypted rooms and MUST NOT
+decrypt encrypted-room content. Unencrypted rooms remain operable in every
+mode unless `require_encrypted_rooms` is `True`.
+
 Production durable sync MUST require the SQLite crypto backend, including for
 plaintext rooms. Missing backend dependencies MUST fail startup with an
 installation diagnosis. The matrix[e2e] extra remains an installation alias;

@@ -173,6 +173,7 @@ def _make_adapter_config(**overrides: Any) -> MatrixConfig:
         "homeserver": "https://matrix.example.com",
         "user_id": "@bot:example.com",
         "access_token": "tok",
+        "encryption_mode": "plaintext",
     }
     defaults.update(overrides)
     return MatrixConfig(**defaults)
@@ -708,6 +709,7 @@ class TestSessionRoomRedact:
                 homeserver="https://matrix.example.com",
                 user_id="@bot:example.com",
                 access_token="tok",
+                encryption_mode="plaintext",
             )
         )
         try:

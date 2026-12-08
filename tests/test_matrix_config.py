@@ -232,15 +232,36 @@ class TestMatrixConfigSecretSafety:
 class TestMatrixConfigEncryptionMode:
     """encryption_mode field defaults and validation."""
 
-    def test_default_is_plaintext(self) -> None:
-        """Default encryption_mode is 'plaintext'."""
+    def test_default_is_e2ee_required(self) -> None:
+        """Default encryption_mode is 'e2ee_required'."""
         config = MatrixConfig(
             adapter_id="matrix-1",
             homeserver="https://matrix.example.com",
             user_id="@bot:example.com",
             access_token="s3cret",
         )
-        assert config.encryption_mode == "plaintext"
+        assert config.encryption_mode == "e2ee_required"
+
+    def test_validate_defaults_to_e2ee_required(self) -> None:
+        """Validation keeps the e2ee_required default when the field is omitted."""
+        config = MatrixConfig(
+            adapter_id="matrix-1",
+            homeserver="https://matrix.example.com",
+            user_id="@bot:example.com",
+            access_token="s3cret",
+        )
+        assert config.validate().encryption_mode == "e2ee_required"
+
+    def test_explicit_plaintext_opt_out(self) -> None:
+        """Setting encryption_mode='plaintext' keeps the previous behavior."""
+        config = MatrixConfig(
+            adapter_id="matrix-1",
+            homeserver="https://matrix.example.com",
+            user_id="@bot:example.com",
+            access_token="s3cret",
+            encryption_mode="plaintext",
+        )
+        assert config.validate().encryption_mode == "plaintext"
 
     def test_explicit_e2ee_required(self) -> None:
         """Explicitly setting encryption_mode='e2ee_required'."""

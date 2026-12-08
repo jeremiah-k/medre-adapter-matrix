@@ -39,6 +39,7 @@ def starting_adapter(monkeypatch):
             homeserver="https://example.com",
             user_id="@bot:example.com",
             access_token="test-token",
+            encryption_mode="plaintext",
         )
     )
 
@@ -210,6 +211,7 @@ async def test_runtime_classifies_initial_ack_as_healthy_startup(
                         "homeserver": "https://example.com",
                         "user_id": "@bot:example.com",
                         "access_token": "test-token",
+                        "encryption_mode": "plaintext",
                     }
                 }
             },
