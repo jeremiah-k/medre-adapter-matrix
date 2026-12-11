@@ -127,7 +127,8 @@ async def test_durable_joined_members_populates_cache_not_room_projection() -> N
         client=client,
         _crypto_lock=asyncio.Lock(),
         _assert_active=lambda: None,
-        _store=SimpleNamespace(transaction=nullcontext),
+        # The pinned SDK 1.4.9 store protocol passes a keyword-only phase.
+        _store=SimpleNamespace(transaction=lambda **_: nullcontext()),
         _crypto=SimpleNamespace(
             olm=SimpleNamespace(
                 tracked_users={own, peer},
