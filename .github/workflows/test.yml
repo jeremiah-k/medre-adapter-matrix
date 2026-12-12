@@ -93,6 +93,9 @@ jobs:
       - name: Install this adapter without native SDKs
         if: matrix.mode == 'fake'
         run: uv pip install --python .core/.venv/bin/python --no-deps -e .
+      - name: Select the reviewed Matrix SDK for branch checks
+        if: matrix.mode == 'sdk' && github.event_name != 'schedule' && inputs.sdk_ref == ''
+        run: echo "UV_CONSTRAINT=$GITHUB_WORKSPACE/.github/ci/sdk-constraints.txt" >> "$GITHUB_ENV"
       - name: Select the declared Matrix SDK floor
         if: matrix.mode == 'sdk-floor'
         shell: bash

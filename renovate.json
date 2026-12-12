@@ -3,6 +3,7 @@
   "extends": ["config:best-practices"],
   "enabledManagers": [
     "pep621",
+    "pip_requirements",
     "github-actions",
     "dockerfile",
     "docker-compose",
@@ -10,6 +11,9 @@
     "custom.regex"
   ],
   "timezone": "America/Chicago",
+  "pip_requirements": {
+    "managerFilePatterns": ["/^\\.github/ci/sdk-constraints\\.txt$/"]
+  },
   "dependencyDashboard": {
     "enabled": true
   },
@@ -30,6 +34,19 @@
       "description": "Keep in-range core releases installable without raising the minimum",
       "matchPackageNames": ["medre"],
       "rangeStrategy": "replace"
+    },
+    {
+      "description": "Review SDK patches in the CI constraint while preserving the supported installation range",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["mindroom-nio"],
+      "rangeStrategy": "replace"
+    },
+    {
+      "description": "Qualify a new SDK series explicitly with its compatibility range",
+      "matchManagers": ["pip_requirements"],
+      "matchPackageNames": ["mindroom-nio"],
+      "matchUpdateTypes": ["minor", "major"],
+      "enabled": false
     },
     {
       "description": "Trunk tool pins are refreshed by deliberate trunk upgrade rounds, not tracked as dependencies",

@@ -5,7 +5,7 @@ identity.  It intentionally sits beside, rather than inside, the generic
 Matrix session lifecycle so that identity rotation, repair, and diagnostics
 remain explicit adapter concerns.
 
-The active provider is treated as a capability boundary.  mindroom-nio 0.40
+The active provider is treated as a capability boundary.  mindroom-nio
 supplies the producer implementation (``ensure_cross_signing`` and the
 persisted ``cross_signing_identity``); MEDRE decides when that producer may be
 used and verifies the server-visible master -> self-signing -> current-device
