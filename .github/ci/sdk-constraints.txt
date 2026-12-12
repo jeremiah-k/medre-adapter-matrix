@@ -1,0 +1,2 @@
+# Reviewed SDK for CI. The wheel's compatibility range lives in pyproject.toml.
+mindroom-nio==1.4.10

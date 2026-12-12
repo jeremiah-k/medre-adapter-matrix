@@ -92,7 +92,18 @@ separate qualification tiers.
 ## Coordinated CI
 
 The repository CI installs MEDRE core and this adapter. Its fake job omits
-native SDK dependencies; its SDK job installs this distribution's declared pins.
+native SDK dependencies. The base and E2EE requirements in `pyproject.toml`
+define the supported mindroom-nio range for users.
+
+For regular SDK checks, Renovate proposes patch updates to
+[`sdk-constraints.txt`](../../.github/ci/sdk-constraints.txt). Review the
+resolved version in the job summary and the SDK contract results before
+merging. The daily schedule resolves the range without that constraint to
+catch new patches early. The separate Python 3.13 floor job always selects
+the declared minimum. Change the minimum only when the adapter needs it.
+When adopting a new SDK series, review both requirements and the CI
+constraint together.
+
 CI resolves MEDRE `main` once per run by default. Keep the repository Actions variable
 `MEDRE_CORE_REF` unset so pull-request checks retain that baseline. Qualify a
 candidate pair with a one-run dispatch and a full core commit SHA:
@@ -111,7 +122,7 @@ A manual `sdk_ref` selects a full commit from `jeremiah-k/mindroom-nio` for
 installed-SDK jobs. The candidate is installed within the locked core constraints;
 its package version must satisfy the adapter's declared dependency. CI checks
 package consistency and installed-source provenance, and records the exact SDK
-commit. Default jobs retain the released SDK pin. Candidate-source runs qualify
+commit. The candidate bypasses the reviewed patch constraint. Candidate-source runs qualify
 an experiment; they do not change deployment dependencies or compatibility pins.
 
 Core's compatibility matrix tests each selected adapter at the exact commit
