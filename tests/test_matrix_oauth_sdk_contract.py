@@ -26,7 +26,9 @@ async def test_real_sdk_send_uses_fresh_bearer_without_query_credentials():
         saved.user_id,
         config=nio.AsyncClientConfig(encryption_enabled=False),
     )
-    http = SimpleNamespace(request=AsyncMock(return_value=object()), close=AsyncMock())
+    http = SimpleNamespace(
+        request=AsyncMock(return_value=object()), close=AsyncMock(), closed=False
+    )
     client.client_session = http
     manager = SimpleNamespace(
         session=saved, access_token=AsyncMock(return_value="FRESH_TOKEN")
