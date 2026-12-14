@@ -747,6 +747,76 @@ async def test_upload_permanent_error_is_permanent() -> None:
     assert excinfo.value.transient is False
 
 
+async def test_upload_decode_fault_is_uncertain_transient() -> None:
+    """A decode fault after the upload boundary proves nothing about storage.
+
+    The bytes may have been stored even though the response never decoded,
+    so the outcome is unconfirmed: transient, never a definitive permanent
+    failure. The room handoff still gates what any recipient sees.
+    """
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    session = StubEgressSession(
+        upload_responses=[UnicodeDecodeError("b", b"", 0, 1, "x")]
+    )
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+
+    with pytest.raises(AdapterSendError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert excinfo.value.transient is True
+    assert "unconfirmed" in str(excinfo.value)
+    assert adapter._permanent_delivery_failures == 0
+    assert adapter._transient_delivery_failures == 1
+
+
+async def test_pre_upload_store_fault_is_permanent() -> None:
+    """A seam fault before the upload boundary never moved bytes.
+
+    The definitive failure claim is sound: no upload was attempted, so
+    there is no uncertainty about storage state.
+    """
+
+    class _FaultStore:
+        async def load_for_event(self, event_id: str, content_ref: str) -> Any:
+            raise RuntimeError("store backend fault")
+
+    session = StubEgressSession()
+    adapter = make_adapter(session, make_seam(_FaultStore()))
+
+    with pytest.raises(AdapterPermanentError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert "store backend fault" in str(excinfo.value)
+    assert excinfo.value.transient is False
+    assert session.upload_calls == []
+
+
+async def test_upload_success_over_5xx_transport_is_uncertain_transient() -> None:
+    """A content URI over a 5xx transport response is not upload confirmation.
+
+    The SDK builds the response object from the parsed body regardless of
+    transport status, so success evidence must include a 2xx transport
+    response when one is present.
+    """
+    response = SimpleNamespace(
+        content_uri="mxc://example.com/abc",
+        transport_response=SimpleNamespace(status=503),
+    )
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    session = StubEgressSession(upload_responses=[(response, None)])
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+
+    with pytest.raises(AdapterSendError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert excinfo.value.transient is True
+    assert "unconfirmed" in str(excinfo.value)
+    assert adapter._permanent_delivery_failures == 0
+    assert adapter._transient_delivery_failures == 1
+    assert session.room_send_calls == []
+
+
 # ---------------------------------------------------------------------------
 # FakeMatrixAdapter seam semantics
 # ---------------------------------------------------------------------------

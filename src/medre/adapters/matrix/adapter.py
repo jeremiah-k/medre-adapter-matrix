@@ -1440,6 +1440,7 @@ class MatrixAdapter(AdapterContract):
         self._defer_for_outbound_cooldown()
 
         timeout = float(seam.policy.transfer_timeout_seconds)
+        upload_entered = False
         try:
             async with seam.permits.acquire():
                 stored = await asyncio.wait_for(
@@ -1461,6 +1462,10 @@ class MatrixAdapter(AdapterContract):
                     if isinstance(mime, str) and mime
                     else "application/octet-stream"
                 )
+                # Past this line the SDK upload boundary is entered: any
+                # exception the upload raises leaves the storage outcome
+                # unknown.
+                upload_entered = True
                 response, keys = await asyncio.wait_for(
                     self._session.upload_media(
                         data=stored.data,
@@ -1494,6 +1499,19 @@ class MatrixAdapter(AdapterContract):
                 raise AdapterSendError(
                     f"media upload transport failure: {exc}", transient=True
                 ) from exc
+            if upload_entered:
+                # Exceptions surfaced after the SDK upload boundary was
+                # entered — response decoding faults, SDK contract errors —
+                # prove nothing about whether the bytes were stored. Surface
+                # the outcome uncertain so the durable scheduler owns the
+                # retry instead of claiming a definitive failure; the room
+                # handoff below still gates what any recipient ever sees.
+                self._transient_delivery_failures += 1
+                raise AdapterSendError(
+                    f"media upload outcome unconfirmed: {exc}", transient=True
+                ) from exc
+            # Pre-upload seam faults (permit, content load) never moved
+            # bytes, so a definitive failure claim is sound here.
             self._permanent_delivery_failures += 1
             raise AdapterPermanentError(str(exc)) from exc
 
@@ -1529,6 +1547,24 @@ class MatrixAdapter(AdapterContract):
                 )
             self._permanent_delivery_failures += 1
             raise AdapterPermanentError(f"media upload failed: {err_msg}")
+
+        transport_status = _error_http_status(response)
+        if isinstance(transport_status, int) and not (200 <= transport_status <= 299):
+            # A content URI over a non-2xx transport response is not upload
+            # confirmation: the SDK builds the response object from the
+            # parsed body regardless of transport status. A 4xx proves the
+            # rejection; anything else stays uncertain.
+            if 400 <= transport_status < 500:
+                self._permanent_delivery_failures += 1
+                raise AdapterPermanentError(
+                    f"media upload rejected (HTTP {transport_status}): {response}"
+                )
+            self._transient_delivery_failures += 1
+            raise AdapterSendError(
+                f"media upload outcome unconfirmed (HTTP {transport_status}); "
+                "the bytes may have been stored",
+                transient=True,
+            )
 
         wire_content = dict(template)
         if room_encrypted:
