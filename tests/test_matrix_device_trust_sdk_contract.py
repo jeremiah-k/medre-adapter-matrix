@@ -96,7 +96,7 @@ async def test_classic_joined_members_completes_the_preflight_view(monkeypatch) 
 async def test_durable_joined_members_populates_cache_not_room_projection() -> None:
     import asyncio
     import json
-    from contextlib import nullcontext
+    from contextlib import asynccontextmanager, nullcontext
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
@@ -121,14 +121,30 @@ async def test_durable_joined_members_populates_cache_not_room_projection() -> N
         device_store=devices,
         device_id="BOT",
         should_query_keys=False,
+        should_claim_keys=False,
+        _http_close_count=0,
+        client_session=None,
         invalidate_outbound_session=Mock(),
     )
+    if hasattr(nio.AsyncClient, "_http_binding"):
+        client._http_binding = lambda: nio.AsyncClient._http_binding(client)
+
+    @asynccontextmanager
+    async def async_transaction(**kwargs):
+        assert kwargs["phase"] == "crypto"
+        assert owner._crypto_lock.locked()
+        yield
+
     owner = SimpleNamespace(
         client=client,
         _crypto_lock=asyncio.Lock(),
         _assert_active=lambda: None,
-        # The pinned SDK 1.4.9 store protocol passes a keyword-only phase.
-        _store=SimpleNamespace(transaction=lambda **_: nullcontext()),
+        _poison=Mock(),
+        _make_durable=AsyncMock(),
+        _store=SimpleNamespace(
+            transaction=lambda **_: nullcontext(),
+            async_transaction=async_transaction,
+        ),
         _crypto=SimpleNamespace(
             olm=SimpleNamespace(
                 tracked_users={own, peer},
@@ -179,17 +195,97 @@ async def test_durable_joined_members_populates_cache_not_room_projection() -> N
     assert report.recipients[0].devices[0].verified is True
 
 
-def test_pinned_nio_keys_query_delegates_to_durable_locked_transaction() -> None:
-    """Review the real pinned SDK path, not an invented owner method."""
-    import inspect
+async def test_pinned_nio_keys_query_delegates_to_durable_locked_transaction(
+    monkeypatch,
+) -> None:
+    """Exercise the real outbound path; lock and commit must precede sending."""
+    import asyncio
+    from contextlib import asynccontextmanager, contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
 
     import nio
     from nio.durable.outbound import OutboundCrypto
 
-    entrypoint = inspect.getsource(nio.AsyncClient.keys_query)
-    locked_query = inspect.getsource(OutboundCrypto.keys_query)
-    queued_query = inspect.getsource(OutboundCrypto._keys_query)
-    assert "self._durable_session._outbound.keys_query" in entrypoint
-    assert "async with self.session._crypto_lock:" in locked_query
-    assert "await self._keys_query(user_set)" in locked_query
-    assert "with self.transaction():" in queued_query
+    # Preserve the public delegation guard independently of private helper names.
+    assert "self._durable_session._outbound.keys_query" in inspect.getsource(
+        nio.AsyncClient.keys_query
+    )
+    peer = "@peer:example.org"
+    lock = asyncio.Lock()
+    events = []
+    request = object()
+    response = Mock(spec=nio.KeysQueryResponse)
+    client = SimpleNamespace(
+        should_claim_keys=False,
+        should_query_keys=True,
+        _http_close_count=0,
+        client_session=None,
+    )
+    if hasattr(nio.AsyncClient, "_http_binding"):
+        client._http_binding = lambda: nio.AsyncClient._http_binding(client)
+
+    @contextmanager
+    def transaction(**kwargs):
+        # The durable store scopes transactions to the crypto phase where the
+        # SDK passes one; the synchronous protocol omits the keyword.
+        assert kwargs.get("phase", "crypto") == "crypto"
+        assert lock.locked()
+        events.append("begin")
+        yield
+        events.append("commit")
+
+    @asynccontextmanager
+    async def async_transaction(**kwargs):
+        with transaction(**kwargs):
+            yield
+
+    def enqueue(users):
+        assert users == {peer}
+        assert events == ["begin"]
+        events.append("enqueue")
+        return request
+
+    owner = SimpleNamespace(
+        client=client,
+        _crypto_lock=lock,
+        _assert_active=lambda: None,
+        _poison=Mock(),
+        _make_durable=AsyncMock(),
+        _store=SimpleNamespace(
+            transaction=transaction, async_transaction=async_transaction
+        ),
+        _crypto=SimpleNamespace(
+            _pending=lambda: None,
+            olm=SimpleNamespace(
+                users_for_key_query={peer},
+                wedged_devices=(),
+                key_request_devices_no_session=(),
+            ),
+            enqueue_query=enqueue,
+        ),
+    )
+    outbound = OutboundCrypto(owner)
+
+    async def send(actual, **kwargs):
+        assert actual is request
+        assert lock.locked()
+        assert events == ["begin", "enqueue", "commit"]
+        events.append("send")
+        return response
+
+    monkeypatch.setattr(outbound, "_send", send)
+    task = None
+    try:
+        async with lock:
+            task = asyncio.create_task(outbound.keys_query({peer}))
+            await asyncio.sleep(0)
+            assert events == []
+            assert not task.done()
+        assert await asyncio.wait_for(task, 5) is response
+        assert events == ["begin", "enqueue", "commit", "send"]
+        assert not lock.locked()
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
