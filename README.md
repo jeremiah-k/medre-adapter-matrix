@@ -2,7 +2,7 @@
 
 The Matrix adapter for MEDRE.
 
-Use the [Matrix setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/matrix.md) to prepare and test the connection.
+Use the [Matrix setup guide](docs/setup.md) to prepare and test the connection.
 
 ## Install
 
@@ -44,21 +44,15 @@ adapters:
 routes: {}
 ```
 
-`e2ee_required` is the default encryption mode, matching the encrypted-by-default
-private rooms and direct messages most clients create. With it the adapter
-can decrypt messages when it has the room keys. Rooms without encryption
-keep working unless `require_encrypted_rooms` is enabled. Use
-`encryption_mode: plaintext` for a bridge restricted to unencrypted rooms.
-The durable sync path requires the installed crypto backend in every mode,
-including `e2ee_optional` and `plaintext`.
+`e2ee_required` is the default encryption mode. The durable sync path requires
+the installed crypto backend in every mode; see
+[Encryption readiness](#encryption-readiness).
 
 Supply account settings through MEDRE's environment overrides or the
-credential sidecar; the instance token matches `adapters.matrix.bridge`. Set
-the allowlist to exactly the room(s) you intend to monitor: without it, the
-adapter processes every message from every room the bot has joined. For
-login and E2EE identity setup, room provisioning, all options, and
-troubleshooting, see the
-[Matrix setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/matrix.md).
+credential sidecar; the instance token matches `adapters.matrix.bridge`. For
+login and E2EE identity setup, room provisioning, the encryption-mode
+reference, all options, and troubleshooting, see the
+[Matrix setup guide](docs/setup.md).
 
 ## Verify
 
@@ -69,7 +63,7 @@ medre adapters check --config connections.yaml
 ```
 
 The setup guide's
-[Verify](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/matrix.md#verify)
+[Verify](docs/setup.md#verify)
 section shows expected startup output, shutdown output, and health states.
 
 ## Startup readiness
@@ -165,7 +159,9 @@ medre adapter matrix auth logout
 
 Logout preserves the crypto store and account-signing sidecar. Back them up
 securely together. Password login remains available on supporting homeservers
-through the existing interactive or `--password-stdin` commands.
+through the existing interactive or `--password-stdin` commands, covered with
+the full credential setup in the
+[setup guide](docs/setup.md#token-generation-and-e2ee-identity-setup).
 
 ## Restart and offline messages
 
