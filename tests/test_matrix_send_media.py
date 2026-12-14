@@ -220,9 +220,6 @@ class StubEgressSession:
     def is_room_encrypted(self, room_id: str) -> bool:
         return self._encrypted
 
-    def encryption_state_known(self, room_id: str) -> bool:
-        return True
-
     def is_room_member(self, room_id: str) -> bool:
         return True
 

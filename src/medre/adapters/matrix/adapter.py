@@ -837,11 +837,18 @@ class MatrixAdapter(AdapterContract):
           passes ``peer_trust=False`` and does not carry encrypted content.
         * ``require_encrypted_rooms=True`` — fail closed.  The send is
           refused unless crypto is active *and* the room is affirmatively
-          established as encrypted.  Known plaintext rooms are rejected
-          permanently.  Unknown-encryption rooms are refused transiently so
-          durable delivery can retry after sync establishes room state; a
-          crypto-unavailable session (``e2ee_optional`` fallback) never sends
-          at all rather than silently downgrading to plaintext.
+          established as encrypted.  Session-tracked plaintext and plaintext
+          confirmed by a room-scoped ``m.room.encryption`` lookup answered
+          ``M_NOT_FOUND`` over HTTP 404 are rejected permanently.  A local
+          ``encrypted == False`` is never affirmative plaintext evidence —
+          nio rooms carry that default until the server's encryption event
+          is applied — so every other unencrypted read is confirmed against
+          the server, and unknown verdicts, present server-side encryption
+          events, or membership lost during the awaited lookup defer the
+          send transiently so durable delivery can retry after the
+          session's state converges; a crypto-unavailable session
+          (``e2ee_optional`` fallback) never sends at all rather than
+          silently downgrading to plaintext.
         * ``require_encrypted_rooms=False`` — the inverse safeguard
           only: an encrypted room must not be sent to with inactive
           crypto.  Plaintext/unknown rooms send as before.
@@ -880,7 +887,34 @@ class MatrixAdapter(AdapterContract):
                     transient=False,
                 )
             if not room_encrypted:
-                if self._session.encryption_state_known(room_id):
+                # A local False is never affirmative plaintext evidence: nio
+                # rooms carry encrypted=False until the server's
+                # m.room.encryption event reaches the local projection, so
+                # the join/initial-sync window cannot distinguish plaintext
+                # from not-yet-known. Session-tracked plaintext stays
+                # authoritative; anything else is confirmed against the
+                # server before a permanent refusal, and uncertainty defers.
+                if self._session.room_state(room_id) == "plaintext":
+                    raise MatrixSendError(
+                        f"Matrix room {room_id} is not established as encrypted; "
+                        "require_encrypted_rooms=True refuses plaintext and "
+                        "unverified rooms",
+                        transient=False,
+                    )
+                server_state = await self._session.room_encryption_server_state(room_id)
+                # Re-read the live client after the awaited lookup: a sync
+                # landing meanwhile may establish encryption, and a client
+                # replacement may have dropped membership.
+                if not self._session.is_room_member(room_id):
+                    raise MatrixSendError(
+                        f"Matrix room {room_id} membership is not established "
+                        "after encryption-state confirmation; "
+                        "require_encrypted_rooms=True defers the send",
+                        transient=True,
+                    )
+                if self._session.is_room_encrypted(room_id):
+                    return
+                if server_state == "plaintext":
                     raise MatrixSendError(
                         f"Matrix room {room_id} is not established as encrypted; "
                         "require_encrypted_rooms=True refuses plaintext and "

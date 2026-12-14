@@ -25,6 +25,28 @@ mode MUST NOT authorize downgrading encrypted-room content to plaintext.
 e2ee_required retains its fail-closed startup behavior. Credential identity and
 cross-signing reset policy remain independent of package installation.
 
+## Encrypted-room-only send gate
+
+When `require_encrypted_rooms` is enabled, a plaintext send decision MUST be
+affirmative. A local `encrypted == False` flag never establishes it: a joined
+room carries that flag's default until the server's `m.room.encryption` event
+is applied to the local projection, so the join and initial-sync window cannot
+distinguish a plaintext room from a not-yet-known one. Session-tracked
+plaintext is authoritative. Every other unencrypted read MUST be confirmed
+with one room-scoped `m.room.encryption` state lookup: an affirmative
+`M_NOT_FOUND` answered together with HTTP 404 establishes plaintext and the
+send MUST be refused permanently before any SDK send call. A present
+encryption event, membership that is no longer established after the awaited
+lookup, an unreadable or unknown verdict, or any other lookup outcome MUST
+defer the send as a transient refusal so durable delivery can retry after the
+session's state converges. Membership and local encryption state MUST be
+re-read from the live client after the awaited lookup, and crypto availability
+MUST be checked before any encrypted send; confirmation MUST NOT downgrade an
+affirmatively encrypted room to plaintext delivery. Room-state confirmation
+and the send or upload remain separate Matrix operations: a server-side
+encryption change after confirmation can still race plaintext bytes, so the
+gate provides no atomic server-side guarantee.
+
 When encryption initialization is inactive, later undecryptable event observations
 MUST NOT replace the startup dependency or repair diagnosis. Undecryptable-event
 counters remain available, and event-specific diagnostics MAY replace the last

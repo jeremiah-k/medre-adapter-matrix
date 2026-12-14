@@ -52,7 +52,9 @@ from medre.adapters.matrix.errors import (
     MATRIX_PERMANENT_ERRCODES,
     MatrixAttachmentFetchDeferredError,
     MatrixConnectionError,
+    error_http_status,
     is_nio_rate_limited_response,
+    response_errcode,
 )
 from medre.adapters.matrix.identity import (
     MatrixCrossSigningDiagnostics,
@@ -664,28 +666,43 @@ class MatrixSession:
                     return True
         return False
 
-    def encryption_state_known(self, room_id: str) -> bool:
-        """``True`` when the room's encryption state is affirmatively
-        established.
+    async def room_encryption_server_state(self, room_id: str) -> RoomEncryptionState:
+        """Query the room's ``m.room.encryption`` state from the homeserver.
 
-        Established means session-tracked (``encrypted``/``plaintext``) or
-        the client reports the room with a known ``encrypted`` flag.
-        ``False`` means *not yet established* — callers must distinguish
-        that from an affirmatively unencrypted room before classifying a
-        policy refusal as permanent.
+        Returns ``"encrypted"`` when the server reports the state event
+        present, ``"plaintext"`` only when the room-scoped lookup is
+        affirmatively answered with ``M_NOT_FOUND`` together with HTTP 404,
+        and ``"unknown"`` for every other outcome — transport faults, other
+        errcodes, rate limits, a missing client, or an SDK without the
+        state-query API. Callers MUST treat ``"unknown"`` as fail-closed:
+        it never establishes either policy branch on its own.
+
+        The local room projection can lag the server during the join and
+        initial-sync window — nio rooms carry ``encrypted=False`` until the
+        server's ``m.room.encryption`` event is applied — so a local
+        ``encrypted == False`` never establishes a plaintext policy decision
+        on its own; this lookup is the affirmative evidence path.
         """
-        if self.room_state(room_id) in ("encrypted", "plaintext"):
-            return True
-        if self._client is not None:
-            rooms = getattr(self._client, "rooms", None)
-            if rooms is not None and isinstance(rooms, dict):
-                room_obj = rooms.get(room_id)
-                if (
-                    room_obj is not None
-                    and getattr(room_obj, "encrypted", None) is not None
-                ):
-                    return True
-        return False
+        client = self._client
+        if client is None:
+            return "unknown"
+        lookup = getattr(client, "room_get_state_event", None)
+        if not callable(lookup):
+            return "unknown"
+        try:
+            response = await lookup(room_id, "m.room.encryption")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Transport faults, non-awaitable test doubles, SDK differences:
+            # no evidence either way.
+            return "unknown"
+        if response_errcode(response) == "M_NOT_FOUND":
+            return "plaintext" if error_http_status(response) == 404 else "unknown"
+        content = getattr(response, "content", None)
+        if isinstance(content, dict):
+            return "encrypted"
+        return "unknown"
 
     def _peer_device_members(self, room_id: str) -> tuple[str, ...] | None:
         """Read the complete recipient set used by the pinned SDK's send path."""
