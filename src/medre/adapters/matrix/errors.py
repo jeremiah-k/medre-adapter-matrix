@@ -54,6 +54,38 @@ def retry_after_seconds_from_ms(value: Any) -> float | None:
     return numeric / 1000.0
 
 
+def error_http_status(response: Any) -> int | None:
+    """Return the numeric transport HTTP status carried by a nio response.
+
+    The pinned SDK sets ``http_status`` on error responses from the
+    transport response and leaves it ``None`` on hand-built instances;
+    ``transport_response.status`` is the raw fallback shared by success
+    and error responses. The Matrix errcode (``status_code``) is a string
+    and is never a numeric HTTP status.
+    """
+    http_status = getattr(response, "http_status", None)
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        return http_status
+    transport_response = getattr(response, "transport_response", None)
+    status = getattr(transport_response, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    return None
+
+
+def response_errcode(response: Any) -> str:
+    """Return a nio response's Matrix errcode string, or ``""`` when absent.
+
+    Real ``ErrorResponse`` objects carry the errcode in ``status_code``;
+    duck-typed test doubles conventionally use ``errcode``. Both are read;
+    non-string values (hand-built numeric codes) are ignored.
+    """
+    errcode = getattr(response, "errcode", None) or getattr(
+        response, "status_code", None
+    )
+    return errcode.upper() if isinstance(errcode, str) else ""
+
+
 def is_nio_rate_limited_response(response: Any) -> bool:
     """Return whether a nio response represents Matrix rate limiting."""
     if hasattr(response, "event_id"):

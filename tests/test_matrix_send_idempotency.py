@@ -626,7 +626,7 @@ class TestCounterAccuracy:
 
         result = _make_result()
         with patch("asyncio.sleep", new_callable=AsyncMock):
-            with pytest.raises(AdapterSendError, match="transient retries"):
+            with pytest.raises(AdapterSendError, match="unconfirmed after 3 attempts"):
                 await adapter.deliver(result)
 
         # All 3 attempts are transient

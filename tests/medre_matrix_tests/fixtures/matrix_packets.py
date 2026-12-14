@@ -327,29 +327,40 @@ def make_room_send_response(event_id: str = "$evt001") -> SimpleNamespace:
     return SimpleNamespace(event_id=event_id, transport_response=None)
 
 
-def make_room_send_error(message: str = "Failed to send") -> object:
+def make_room_send_error(
+    errcode: str = "M_UNKNOWN",
+    message: str = "Failed to send",
+    http_status: int | None = None,
+) -> object:
     """Return a duck-typed nio error response (no ``.event_id``).
 
-    Simulates a failed ``room_send`` by producing an object that has **no**
-    ``event_id`` attribute.  Includes a ``__str__`` method that returns the
-    error message, matching nio's error response behaviour.
+    Mirrors the pinned SDK's ``ErrorResponse`` evidence shape: ``status_code``
+    carries the Matrix errcode string, ``http_status`` the numeric transport
+    status (``None`` on hand-built responses, matching the SDK), and
+    ``__str__`` renders both like nio's error responses.
 
     Parameters
     ----------
+    errcode:
+        The Matrix errcode string (``M_FORBIDDEN``, ``M_UNKNOWN``, ...).
     message:
         Human-readable error message.
+    http_status:
+        The numeric HTTP transport status, when the response carries one.
     """
 
     class _ErrorResponse:
         """Minimal nio error-response stand-in."""
 
-        def __init__(self, msg: str) -> None:
-            self._message = msg
+        def __init__(self) -> None:
+            self.status_code = errcode
+            self.http_status = http_status
+            self.retry_after_ms = None
 
         def __str__(self) -> str:
-            return self._message
+            return f"{type(self).__name__}: {errcode} {message}"
 
-    return _ErrorResponse(message)
+    return _ErrorResponse()
 
 
 def make_room_send_response_none_event_id() -> SimpleNamespace:

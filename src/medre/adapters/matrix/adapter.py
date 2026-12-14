@@ -62,9 +62,11 @@ from medre.adapters.matrix.errors import (
     MatrixMediaUnavailableError,
     MatrixSendError,
 )
+from medre.adapters.matrix.errors import error_http_status as _error_http_status
 from medre.adapters.matrix.errors import (
     is_nio_rate_limited_response as _is_nio_rate_limited_response,
 )
+from medre.adapters.matrix.errors import response_errcode as _response_errcode
 from medre.adapters.matrix.errors import (
     retry_after_seconds_from_ms as _retry_after_seconds_from_ms,
 )
@@ -114,6 +116,19 @@ _MATRIX_CAPABILITIES = AdapterCapabilities(
 _MAX_DELIVERY_RETRIES: int = 3
 _DELIVERY_BACKOFF_BASE: float = 0.5  # 500ms
 _DELIVERY_BACKOFF_JITTER: float = 0.25
+
+
+class _NioUncertainOutcomeError(Exception):
+    """Internal sentinel for nio error responses that prove nothing.
+
+    Raised inside the retry loop when ``room_send``/``room_redact`` returns
+    an error response whose transport evidence cannot establish whether the
+    event was recorded (5xx, unparseable gateway bodies, no usable HTTP
+    status). The loop converts it to
+    :class:`AdapterSendError(transient=True)` so durable delivery retries
+    with the same deterministic transaction ID instead of terminating.
+    Not exposed outside this module.
+    """
 
 
 class _NioRateLimitError(Exception):
@@ -189,22 +204,24 @@ def _is_transient_error(exc: BaseException) -> bool:
 
 
 def _is_nio_permanent_response(response: Any) -> bool:
-    """Return True if a nio response indicates a permanent error.
+    """Return True if a nio response carries a definitive refusal.
 
-    Checks for errcodes in :data:`MATRIX_PERMANENT_ERRCODES` (including
-    ``M_FORBIDDEN``, ``M_NOT_FOUND``, ``M_DUPLICATE_ANNOTATION``, etc.)
-    or ``NOT_FOUND``/``FORBIDDEN`` in the string representation, on
-    response objects that lack an ``event_id``.
+    Matrix application errcodes in :data:`MATRIX_PERMANENT_ERRCODES`
+    (including ``M_FORBIDDEN``, ``M_NOT_FOUND``, ``M_DUPLICATE_ANNOTATION``)
+    are definitive server refusals: the homeserver answered with a concrete
+    rejection that resending cannot change. A 4xx transport status is equally
+    definitive: the pinned SDK runs with ``max_timeouts=0``, so no earlier
+    request attempt can have been accepted and superseded by the rejection.
+    Everything else — 5xx responses, unparseable gateway bodies, unknown
+    errcodes, responses without usable transport status — is an uncertain
+    outcome and is classified as transient by the delivery loop.
     """
     if hasattr(response, "event_id"):
         return False
-    errcode = str(getattr(response, "errcode", "") or "").upper()
-    if errcode in MATRIX_PERMANENT_ERRCODES:
+    if _response_errcode(response) in MATRIX_PERMANENT_ERRCODES:
         return True
-    msg = str(response).upper()
-    if "NOT_FOUND" in msg or "FORBIDDEN" in msg:
-        return True
-    return False
+    http_status = _error_http_status(response)
+    return isinstance(http_status, int) and 400 <= http_status < 500
 
 
 def _matrix_txn_id(result: RenderingResult, room_id: str) -> str:
@@ -1131,12 +1148,16 @@ class MatrixAdapter(AdapterContract):
         """Send one room operation with the shared bounded retry policy.
 
         The single retry loop and error classification for redactions,
-        plain sends, and post-upload media sends: transient network errors
-        back off up to :data:`_MAX_DELIVERY_RETRIES` attempts with the
-        deterministic transaction id; rate limits surface immediately as
-        structured transient hints; permanent responses raise without
-        retry.  ``redacts_event_id`` selects the redaction path;
-        ``wire_content`` is required for send paths.
+        plain sends, and post-upload media sends: transport-level faults
+        and send-boundary exceptions back off up to
+        :data:`_MAX_DELIVERY_RETRIES` attempts with the deterministic
+        transaction id; rate limits and outcomes the transport evidence
+        cannot confirm (5xx, unparseable gateway bodies, success shapes
+        without a usable event ID) surface immediately as transient
+        unconfirmed results; definitive refusals — permanent Matrix
+        errcodes, 4xx responses, success-shaped bodies over 4xx transport
+        responses — raise without retry.  ``redacts_event_id`` selects the
+        redaction path; ``wire_content`` is required for send paths.
         """
         is_redaction = redacts_event_id is not None
         last_exc: BaseException | None = None
@@ -1171,24 +1192,48 @@ class MatrixAdapter(AdapterContract):
                         retry_ms = getattr(response, "retry_after_ms", None)
                         raise _NioRateLimitError(str(response), retry_after_ms=retry_ms)
 
-                    # Permanent error response (M_FORBIDDEN, M_NOT_FOUND, etc.)
+                    errcode = _response_errcode(response)
+                    err_msg = str(response)
+                    if errcode:
+                        err_msg = f"{errcode}: {err_msg}"
+
+                    # Definitive refusal (permanent errcode, or a 4xx the
+                    # pinned SDK cannot have retried internally).
                     if _is_nio_permanent_response(response):
-                        err_msg = str(response)
-                        if hasattr(response, "errcode") and response.errcode:
-                            err_msg = f"{response.errcode}: {err_msg}"
                         raise AdapterPermanentError(err_msg)
 
-                    # Unknown error response — treat as permanent
-                    err_msg = str(response)
-                    if hasattr(response, "errcode") and response.errcode:
-                        err_msg = f"{response.errcode}: {err_msg}"
-                    raise AdapterPermanentError(err_msg)
+                    # 5xx, unparseable gateway bodies, and responses without
+                    # usable transport status prove nothing about whether the
+                    # event was recorded. Classify the outcome uncertain:
+                    # surface transient so the durable scheduler can retry
+                    # with the same deterministic transaction ID.
+                    raise _NioUncertainOutcomeError(err_msg)
 
                 event_id = response.event_id
                 if not event_id:
-                    raise AdapterPermanentError(
-                        "homeserver returned empty/missing event_id; "
-                        "delivery may not have been recorded"
+                    # A success-shaped response without a usable event ID
+                    # confirms nothing: the event may or may not have been
+                    # recorded. The outcome is uncertain, not definitively
+                    # failed.
+                    raise _NioUncertainOutcomeError(
+                        "homeserver returned empty/missing event_id"
+                    )
+                transport_status = _error_http_status(response)
+                if isinstance(transport_status, int) and not (
+                    200 <= transport_status <= 299
+                ):
+                    # A success-shaped body over a non-2xx transport response
+                    # is not a delivery confirmation. A 4xx proves the
+                    # rejection (the pinned SDK cannot retry internally);
+                    # anything else stays uncertain.
+                    err_msg = str(response)
+                    if 400 <= transport_status < 500:
+                        raise AdapterPermanentError(
+                            f"Matrix send rejected (HTTP {transport_status}): "
+                            f"{err_msg}"
+                        )
+                    raise _NioUncertainOutcomeError(
+                        f"success-shaped response over HTTP {transport_status}"
                     )
                 operation_metadata: dict[str, object] = {
                     "schema_version": MATRIX_NATIVE_SCHEMA_VERSION,
@@ -1218,6 +1263,16 @@ class MatrixAdapter(AdapterContract):
                 # Non-transient — raise immediately
                 self._permanent_delivery_failures += 1
                 raise
+            except _NioUncertainOutcomeError as exc:
+                # The homeserver answered without evidence that either proves
+                # success or proves rejection. Surface transient immediately:
+                # the deterministic transaction ID makes any durable retry
+                # idempotent, so the durable scheduler owns the retry timing.
+                self._transient_delivery_failures += 1
+                raise AdapterSendError(
+                    f"Matrix send outcome unconfirmed ({exc})",
+                    transient=True,
+                ) from exc
             except _NioRateLimitError as exc:
                 # Rate-limit (M_LIMIT_EXCEEDED / HTTP 429) — do NOT sleep here.
                 # Record the server-directed window for sibling deliveries and
@@ -1264,27 +1319,29 @@ class MatrixAdapter(AdapterContract):
                         "MEDRE's local nio device trust must be established before retrying",
                         transient=True,
                     ) from exc
-                if _is_transient_error(exc):
-                    self._transient_delivery_failures += 1
-                    if attempt < _MAX_DELIVERY_RETRIES - 1:
-                        delay = _DELIVERY_BACKOFF_BASE * (2**attempt)
-                        jitter = delay * _DELIVERY_BACKOFF_JITTER
-                        actual_delay = max(0.0, delay + random.uniform(-jitter, jitter))
-                        await asyncio.sleep(actual_delay)
-                        continue
-                    # Exhausted retries — still transient so pipeline may
-                    # retry at its own level.  Do NOT increment the
-                    # permanent-delivery counter; this is a transient
-                    # exhaustion, not a permanent failure.
-                    raise AdapterSendError(
-                        f"Delivery failed after {_MAX_DELIVERY_RETRIES} "
-                        f"transient retries: {exc}",
-                        transient=True,
-                    ) from exc
-                else:
-                    # Non-transient unexpected error
-                    self._permanent_delivery_failures += 1
-                    raise AdapterPermanentError(str(exc)) from exc
+                # Every other exception surfaced after the SDK send boundary
+                # was entered — transport faults, response decoding errors
+                # (including ``UnicodeDecodeError``), callback faults — is an
+                # uncertain outcome: the event may still have been recorded.
+                # Back off and retry with the same deterministic transaction
+                # ID (the homeserver deduplicates); never claim a definitive
+                # failure the evidence cannot support.
+                self._transient_delivery_failures += 1
+                if attempt < _MAX_DELIVERY_RETRIES - 1:
+                    delay = _DELIVERY_BACKOFF_BASE * (2**attempt)
+                    jitter = delay * _DELIVERY_BACKOFF_JITTER
+                    actual_delay = max(0.0, delay + random.uniform(-jitter, jitter))
+                    await asyncio.sleep(actual_delay)
+                    continue
+                # Exhausted retries — still transient so pipeline may retry
+                # at its own level.  Do NOT increment the permanent-delivery
+                # counter; this is an unconfirmed outcome, not a proven
+                # failure.
+                raise AdapterSendError(
+                    f"Delivery outcome unconfirmed after {_MAX_DELIVERY_RETRIES} "
+                    f"attempts: {exc}",
+                    transient=True,
+                ) from exc
 
         # Safety net: if loop exhausts without raising, classify as permanent. Currently unreachable.
         raise AdapterPermanentError(f"Delivery failed: {last_exc}") from last_exc
