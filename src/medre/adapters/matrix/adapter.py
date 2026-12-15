@@ -884,7 +884,7 @@ class MatrixAdapter(AdapterContract):
                 )
 
         if self._config.require_encrypted_rooms:
-            if not self._session.crypto_enabled:
+            if not session.crypto_enabled:
                 raise MatrixSendError(
                     "require_encrypted_rooms=True but E2EE crypto is not "
                     "active; refusing to send",
@@ -898,7 +898,7 @@ class MatrixAdapter(AdapterContract):
                 # from not-yet-known. Session-tracked plaintext stays
                 # authoritative; anything else is confirmed against the
                 # server before a permanent refusal, and uncertainty defers.
-                if self._session.room_state(room_id) == "plaintext":
+                if session.room_state(room_id) == "plaintext":
                     raise MatrixSendError(
                         f"Matrix room {room_id} is not established as encrypted; "
                         "require_encrypted_rooms=True refuses plaintext and "
@@ -914,14 +914,14 @@ class MatrixAdapter(AdapterContract):
                 # Re-read the live client after the awaited lookup: a sync
                 # landing meanwhile may establish encryption, and a client
                 # replacement may have dropped membership.
-                if not self._session.is_room_member(room_id):
+                if not session.is_room_member(room_id):
                     raise MatrixSendError(
                         f"Matrix room {room_id} membership is not established "
                         "after encryption-state confirmation; "
                         "require_encrypted_rooms=True defers the send",
                         transient=True,
                     )
-                if self._session.is_room_encrypted(room_id):
+                if session.is_room_encrypted(room_id):
                     # Do not authorize using a stale plaintext snapshot (or
                     # skip the strict trust gate). Retry with the new state.
                     raise MatrixSendError(
@@ -947,7 +947,7 @@ class MatrixAdapter(AdapterContract):
                 )
             return
 
-        if self._session.crypto_enabled:
+        if session.crypto_enabled:
             return
 
         if room_encrypted:
@@ -1531,6 +1531,7 @@ class MatrixAdapter(AdapterContract):
                         "Matrix room or session changed before upload; retry with fresh state",
                         transient=True,
                     )
+                self._defer_for_outbound_cooldown()
                 # Past this line the SDK upload boundary is entered: any
                 # exception the upload raises leaves the storage outcome
                 # unknown.
@@ -1544,6 +1545,10 @@ class MatrixAdapter(AdapterContract):
                     )
         except AttachmentContentUnavailableError as exc:
             raise AdapterPermanentError(f"attachment_unavailable:{exc.reason}") from exc
+        except AdapterSendError:
+            # A cooldown raised before upload already carries the scheduler's
+            # structured retry hint. Do not reclassify it as a seam fault.
+            raise
         except AttachmentTransferPermitTimeoutError as exc:
             raise AdapterSendError(
                 f"attachment transfer permit: {exc}", transient=True
@@ -1626,6 +1631,27 @@ class MatrixAdapter(AdapterContract):
                 "Matrix room or session changed after upload; retry with fresh state",
                 transient=True,
             )
+
+        # The upload and permit wait can take much longer than a native
+        # retry backoff. Reauthorize the first room send as well: a fresh
+        # strict trust snapshot and shared cooldown must govern that handoff.
+        try:
+            await self._check_encrypted_room_safety(
+                room_id, room_encrypted=room_encrypted
+            )
+        except MatrixSendError as exc:
+            self._transient_delivery_failures += 1
+            raise AdapterSendError(str(exc), transient=True) from exc
+        if (
+            self._session is not session
+            or session.is_room_encrypted(room_id) != room_encrypted
+            or (room_encrypted and not session.crypto_enabled)
+        ):
+            raise AdapterSendError(
+                "Matrix room or session changed during post-upload authorization",
+                transient=True,
+            )
+        self._defer_for_outbound_cooldown()
 
         wire_content = dict(template)
         if room_encrypted:
