@@ -490,3 +490,35 @@ async def test_encryption_arriving_during_lookup_requires_fresh_attempt() -> Non
     with pytest.raises(AdapterSendError, match="changed during confirmation"):
         await adapter.deliver(_make_result())
     client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["crypto", "encryption", "cooldown"])
+async def test_retry_revalidates_authorization_after_unconfirmed_send(
+    change: str,
+) -> None:
+    """A retry cannot reuse authorization that expired during native backoff."""
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config())
+    client = _send_client()
+    room = SimpleNamespace(room_id=_ROOM, encrypted=True)
+    client.rooms = {_ROOM: room}
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    async def first_send(**kwargs: Any) -> None:
+        if change == "crypto":
+            session._crypto_enabled = False
+        elif change == "encryption":
+            room.encrypted = False
+        else:
+            adapter._remember_outbound_cooldown(60)
+        raise ConnectionError("response lost")
+
+    client.room_send.side_effect = first_send
+    with pytest.raises(AdapterSendError) as exc:
+        await adapter.deliver(_make_result())
+    assert exc.value.transient is True
+    assert client.room_send.await_count == 1
+    if change == "cooldown":
+        assert exc.value.retry_after_seconds > 0
