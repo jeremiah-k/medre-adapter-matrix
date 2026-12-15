@@ -167,7 +167,7 @@ def _build_mock_nio_module() -> MagicMock:
         room_id: str, message_type: str, content: dict, **kwargs: object
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            event_id=f"$sent-{content.get('body', 'msg')[:12]}",
+            event_id=f"$sent-{kwargs['tx_id']}",
             transport_response=SimpleNamespace(status=200),
         )
 

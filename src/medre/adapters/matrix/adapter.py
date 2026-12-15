@@ -88,7 +88,7 @@ from medre.adapters.matrix.relations import (
     extract_matrix_relation,
     matrix_content_layers,
 )
-from medre.adapters.matrix.session import MatrixSession
+from medre.adapters.matrix.session import _MXC_URI_PATTERN, MatrixSession
 from medre.adapters.matrix.startup_info import build_startup_info
 from medre.config.adapters.matrix import MatrixConfig
 
@@ -1264,13 +1264,20 @@ class MatrixAdapter(AdapterContract):
                     raise _NioUncertainOutcomeError(err_msg)
 
                 event_id = response.event_id
-                if not isinstance(event_id, str) or not event_id.strip():
+                if (
+                    not isinstance(event_id, str)
+                    or not event_id.startswith("$")
+                    or not 2 <= len(event_id) <= 255
+                    or not event_id.isascii()
+                    or not event_id.isprintable()
+                    or " " in event_id
+                ):
                     # A success-shaped response without a usable event ID
                     # confirms nothing: the event may or may not have been
                     # recorded. The outcome is uncertain, not definitively
                     # failed.
                     raise _NioUncertainOutcomeError(
-                        "homeserver returned empty/missing event_id"
+                        "homeserver returned malformed event_id"
                     )
                 transport_status = _error_http_status(response)
                 if transport_status is None or not 200 <= transport_status <= 299:
@@ -1571,7 +1578,7 @@ class MatrixAdapter(AdapterContract):
             transport_status is None
             or not 200 <= transport_status <= 299
             or not isinstance(content_uri, str)
-            or not content_uri.startswith("mxc://")
+            or _MXC_URI_PATTERN.fullmatch(content_uri) is None
         ):
             self._transient_delivery_failures += 1
             raise AdapterSendError(

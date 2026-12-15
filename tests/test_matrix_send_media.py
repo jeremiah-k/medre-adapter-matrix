@@ -1098,6 +1098,9 @@ def test_transient_error_classifier_matches_transport_shapes() -> None:
     "response",
     [
         SimpleNamespace(content_uri="mxc://hs/up1"),
+        SimpleNamespace(content_uri="mxc://", http_status=200),
+        SimpleNamespace(content_uri="mxc://hs/", http_status=200),
+        SimpleNamespace(content_uri="mxc://hs/id?token=bad", http_status=200),
         SimpleNamespace(errcode="M_UNKNOWN"),
         SimpleNamespace(
             content_uri="mxc://hs/up1", http_status=429, retry_after_ms=250

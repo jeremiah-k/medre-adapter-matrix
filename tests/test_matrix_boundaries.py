@@ -1164,6 +1164,11 @@ class TestStartFailureCleanup:
     [
         SimpleNamespace(event_id="$unconfirmed"),
         SimpleNamespace(event_id=17, http_status=200),
+        SimpleNamespace(event_id="not-an-event", http_status=200),
+        SimpleNamespace(event_id="$", http_status=200),
+        SimpleNamespace(event_id="$bad id", http_status=200),
+        SimpleNamespace(event_id="$bad\n", http_status=200),
+        SimpleNamespace(event_id="$" + "x" * 255, http_status=200),
         SimpleNamespace(event_id="$limited", http_status=429, retry_after_ms=250),
         SimpleNamespace(errcode="M_FORBIDDEN", http_status=502),
     ],
