@@ -71,9 +71,14 @@ unavailable device view are all trust gaps. The adapter MUST NOT auto-verify pee
 to a weaker transport, and MUST NOT deliver an authorized encrypted send to a
 recipient with trust gaps under `strict` policy: the send MUST be refused
 before any SDK send call with a retryable, actionable error naming the room,
-the offending devices, and the verification remedy. Under `strict`, trust state MUST be
-re-read on every delivery attempt so devices verified or reset between
-attempts are honored on the next one. The adapter MUST also
+the offending devices, and the verification remedy. Under `strict`, trust
+state MUST be re-read on every delivery attempt, including a bounded retry
+after backoff, so devices verified or reset between attempts are honored.
+Before repeating a room operation, the adapter MUST revalidate the session,
+room encryption mode, active crypto where required, and shared outbound
+cooldown. Changed authorization defers the operation rather than treating an
+earlier uncertain handoff as rejected. These local checks do not establish
+atomic authorization against concurrent remote state changes. The adapter MUST also
 pass `ignore_unverified_devices=False` to nio so a device discovered while
 preparing group-session sharing cannot bypass the earlier snapshot. A nio
 `OlmUnverifiedDeviceError` before room handoff is a retryable trust refusal,

@@ -822,7 +822,8 @@ class MatrixAdapter(AdapterContract):
         Three layers consume the caller's encryption snapshot (session
         room-state cache first, then the client's normalized room state).
         A changed snapshot during confirmation defers rather than authorizes
-        delivery on the old state. Media revalidates it at upload boundaries.
+        delivery on the old state. Media revalidates it at upload boundaries,
+        and room sends revalidate it before bounded retries.
 
         * Peer-device trust (``peer_trust=True``) — only an explicitly
           selected ``strict`` policy evaluates peer-device trust on encrypted
@@ -874,9 +875,12 @@ class MatrixAdapter(AdapterContract):
 
         if peer_trust and self._config.verification_policy == "strict":
             await self._check_peer_device_trust(room_id, room_encrypted=room_encrypted)
-            if self._session is not session:
+            if (
+                self._session is not session
+                or session.is_room_encrypted(room_id) != room_encrypted
+            ):
                 raise MatrixSendError(
-                    "Matrix session changed during trust check", transient=True
+                    "Matrix room or session changed during trust check", transient=True
                 )
 
         if self._config.require_encrypted_rooms:
@@ -1166,9 +1170,8 @@ class MatrixAdapter(AdapterContract):
             txn_id = _matrix_txn_id(result, room_id)
 
         # Fail fast while a shared server-directed cooldown is active: one
-        # gate per delivery, outside the in-adapter retry loop, so the
-        # structured retry hint propagates to the durable scheduler instead
-        # of being misclassified by the generic retry handler below.
+        # initial gate outside the retry loop; subsequent attempts check again
+        # after backoff, before entering the native send boundary.
         self._defer_for_outbound_cooldown()
 
         return await self._dispatch_room_operation(
@@ -1177,6 +1180,7 @@ class MatrixAdapter(AdapterContract):
             txn_id=txn_id,
             redacts_event_id=redacts_event_id if is_redaction else None,
             wire_content=None if is_redaction else wire_content,
+            room_encryption=None if is_redaction else room_encrypted,
         )
 
     async def _dispatch_room_operation(
@@ -1187,7 +1191,7 @@ class MatrixAdapter(AdapterContract):
         txn_id: str,
         redacts_event_id: str | None,
         wire_content: dict[str, Any] | None,
-        media_encryption: bool | None = None,
+        room_encryption: bool | None = None,
     ) -> AdapterHandoffResult:
         """Send one room operation with the shared bounded retry policy.
 
@@ -1210,16 +1214,38 @@ class MatrixAdapter(AdapterContract):
             raise AdapterPermanentError("session is not initialized")
         for attempt in range(_MAX_DELIVERY_RETRIES):
             if self._session is not session or (
-                media_encryption is not None
+                room_encryption is not None
                 and (
-                    session.is_room_encrypted(room_id) != media_encryption
-                    or (media_encryption and not session.crypto_enabled)
+                    session.is_room_encrypted(room_id) != room_encryption
+                    or (room_encryption and not session.crypto_enabled)
                 )
             ):
                 raise AdapterSendError(
                     "Matrix room or session changed before handoff; retry with fresh state",
                     transient=True,
                 )
+            if attempt:
+                # Backoff yields to sync, trust changes and sibling sends.
+                # A prior possibly accepted operation must not be followed by
+                # another send under stale authorization or a new wire mode.
+                if room_encryption is not None:
+                    try:
+                        await self._check_encrypted_room_safety(
+                            room_id, room_encrypted=room_encryption
+                        )
+                    except MatrixSendError as exc:
+                        self._transient_delivery_failures += 1
+                        raise AdapterSendError(str(exc), transient=True) from exc
+                    if (
+                        self._session is not session
+                        or session.is_room_encrypted(room_id) != room_encryption
+                        or (room_encryption and not session.crypto_enabled)
+                    ):
+                        raise AdapterSendError(
+                            "Matrix room or session changed during retry authorization",
+                            transient=True,
+                        )
+                self._defer_for_outbound_cooldown()
             try:
                 if is_redaction:
                     response = await session.room_redact(
@@ -1407,8 +1433,10 @@ class MatrixAdapter(AdapterContract):
                     transient=True,
                 ) from exc
 
-        # Safety net: if loop exhausts without raising, classify as permanent. Currently unreachable.
-        raise AdapterPermanentError(f"Delivery failed: {last_exc}") from last_exc
+        # Defensive fallback: exhaustion cannot establish a definitive refusal.
+        raise AdapterSendError(
+            f"Delivery outcome unconfirmed: {last_exc}", transient=True
+        ) from last_exc
 
     async def _deliver_send_media(
         self,
@@ -1624,7 +1652,7 @@ class MatrixAdapter(AdapterContract):
             txn_id=txn_id,
             redacts_event_id=None,
             wire_content=wire_content,
-            media_encryption=room_encrypted,
+            room_encryption=room_encrypted,
         )
 
     # -- Inbound callback ---------------------------------------------------

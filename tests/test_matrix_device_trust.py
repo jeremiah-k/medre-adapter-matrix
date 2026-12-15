@@ -434,6 +434,25 @@ class TestStrictVerificationRefusal:
         assert client.room_send.await_count == 1
         assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 1
 
+    async def test_trust_reset_during_retry_defers_second_send(self) -> None:
+        config = _make_config(verification_policy="strict")
+        adapter = MatrixAdapter(config)
+        adapter.ctx = _make_ctx()
+        devices = {ALICE: {"ALICEDEV": _FakeDevice(True, "verified")}}
+        client = _stub_client({ALICE: {}}, devices)
+        _wire_encrypted_session(adapter, client, config)
+
+        async def first_send(**kwargs: Any) -> None:
+            devices[ALICE]["ALICEDEV"] = _FakeDevice(False, "unset")
+            raise ConnectionError("response lost")
+
+        client.room_send.side_effect = first_send
+        with pytest.raises(AdapterSendError) as exc_info:
+            await adapter.deliver(_make_result())
+        assert exc_info.value.transient is True
+        assert client.room_send.await_count == 1
+        assert f"{ALICE}/ALICEDEV" in str(exc_info.value)
+
     async def test_strict_refusal_counter_is_observable(self) -> None:
         config = _make_config(verification_policy="strict")
         adapter = MatrixAdapter(config)
