@@ -220,9 +220,6 @@ class StubEgressSession:
     def is_room_encrypted(self, room_id: str) -> bool:
         return self._encrypted
 
-    def encryption_state_known(self, room_id: str) -> bool:
-        return True
-
     def is_room_member(self, room_id: str) -> bool:
         return True
 
@@ -270,7 +267,9 @@ class StubEgressSession:
                 "tx_id": tx_id,
             }
         )
-        return SimpleNamespace(event_id="$sent-ok")
+        return SimpleNamespace(
+            event_id="$sent-ok", transport_response=SimpleNamespace(status=200)
+        )
 
 
 class StubContentStore:
@@ -536,7 +535,13 @@ async def test_deliver_policy_disabled_fails_closed_without_loading() -> None:
 async def test_deliver_loads_content_scoped_to_event_and_ref() -> None:
     session = StubEgressSession(
         upload_responses=[
-            (SimpleNamespace(content_uri="mxc://hs/up1"), None),
+            (
+                SimpleNamespace(
+                    content_uri="mxc://hs/up1",
+                    transport_response=SimpleNamespace(status=200),
+                ),
+                None,
+            ),
         ]
     )
     store = StubContentStore(
@@ -578,7 +583,15 @@ async def test_deliver_plaintext_room_uploads_and_sends_url() -> None:
     )
     session = StubEgressSession(
         encrypted=False,
-        upload_responses=[(SimpleNamespace(content_uri="mxc://hs/up1"), None)],
+        upload_responses=[
+            (
+                SimpleNamespace(
+                    content_uri="mxc://hs/up1",
+                    transport_response=SimpleNamespace(status=200),
+                ),
+                None,
+            )
+        ],
     )
     adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
 
@@ -617,7 +630,13 @@ async def test_deliver_encrypted_room_sends_file_with_keys() -> None:
     session = StubEgressSession(
         encrypted=True,
         upload_responses=[
-            (SimpleNamespace(content_uri="mxc://hs/up1"), keys),
+            (
+                SimpleNamespace(
+                    content_uri="mxc://hs/up1",
+                    transport_response=SimpleNamespace(status=200),
+                ),
+                keys,
+            ),
         ],
     )
     adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
@@ -637,13 +656,8 @@ async def test_deliver_encrypted_room_sends_file_with_keys() -> None:
     assert result.native_message_id == "$sent-ok"
 
 
-async def test_deliver_reads_room_encryption_once_for_safety_and_upload() -> None:
-    """One encryption snapshot feeds both the safety gate and the upload.
-
-    A sync landing between two separate reads could flip the delivery
-    between encrypted and plaintext after the policy gate passed; the gate
-    and the upload must consume the same value.
-    """
+async def test_deliver_refuses_changed_room_encryption_before_upload() -> None:
+    """A changed encryption snapshot must be retried before uploading."""
 
     class FlippingEgressSession(StubEgressSession):
         def __init__(self, **kwargs: Any) -> None:
@@ -660,20 +674,21 @@ async def test_deliver_reads_room_encryption_once_for_safety_and_upload() -> Non
     session = FlippingEgressSession(
         upload_responses=[
             (
-                SimpleNamespace(content_uri="mxc://hs/up1"),
+                SimpleNamespace(
+                    content_uri="mxc://hs/up1",
+                    transport_response=SimpleNamespace(status=200),
+                ),
                 {"v": "v2", "key": {"k": "k" * 43}, "iv": "i" * 24, "hashes": {}},
             )
         ],
     )
     adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
 
-    await adapter.deliver(send_media_result())
+    with pytest.raises(AdapterSendError, match="changed before upload"):
+        await adapter.deliver(send_media_result())
 
-    assert session.encryption_reads == 1
-    assert session.upload_calls[0]["encrypt"] is True
-    wire = session.room_send_calls[0]["content"]
-    assert "url" not in wire  # the encrypted snapshot drove an encrypted send
-    assert "file" in wire
+    assert session.upload_calls == []
+    assert session.room_send_calls == []
 
 
 async def test_upload_rate_limit_is_transient_and_opens_cooldown() -> None:
@@ -748,6 +763,76 @@ async def test_upload_permanent_error_is_permanent() -> None:
     assert "media upload failed" in str(excinfo.value)
     assert "M_FORBIDDEN" in str(excinfo.value)
     assert excinfo.value.transient is False
+
+
+async def test_upload_decode_fault_is_uncertain_transient() -> None:
+    """A decode fault after the upload boundary proves nothing about storage.
+
+    The bytes may have been stored even though the response never decoded,
+    so the outcome is unconfirmed: transient, never a definitive permanent
+    failure. The room handoff still gates what any recipient sees.
+    """
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    session = StubEgressSession(
+        upload_responses=[UnicodeDecodeError("b", b"", 0, 1, "x")]
+    )
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+
+    with pytest.raises(AdapterSendError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert excinfo.value.transient is True
+    assert "unconfirmed" in str(excinfo.value)
+    assert adapter._permanent_delivery_failures == 0
+    assert adapter._transient_delivery_failures == 1
+
+
+async def test_pre_upload_store_fault_is_permanent() -> None:
+    """A seam fault before the upload boundary never moved bytes.
+
+    The definitive failure claim is sound: no upload was attempted, so
+    there is no uncertainty about storage state.
+    """
+
+    class _FaultStore:
+        async def load_for_event(self, event_id: str, content_ref: str) -> Any:
+            raise RuntimeError("store backend fault")
+
+    session = StubEgressSession()
+    adapter = make_adapter(session, make_seam(_FaultStore()))
+
+    with pytest.raises(AdapterPermanentError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert "store backend fault" in str(excinfo.value)
+    assert excinfo.value.transient is False
+    assert session.upload_calls == []
+
+
+async def test_upload_success_over_5xx_transport_is_uncertain_transient() -> None:
+    """A content URI over a 5xx transport response is not upload confirmation.
+
+    The SDK builds the response object from the parsed body regardless of
+    transport status, so success evidence must include a 2xx transport
+    response when one is present.
+    """
+    response = SimpleNamespace(
+        content_uri="mxc://example.com/abc",
+        transport_response=SimpleNamespace(status=503),
+    )
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    session = StubEgressSession(upload_responses=[(response, None)])
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+
+    with pytest.raises(AdapterSendError) as excinfo:
+        await adapter.deliver(send_media_result())
+    assert excinfo.value.transient is True
+    assert "unconfirmed" in str(excinfo.value)
+    assert adapter._permanent_delivery_failures == 0
+    assert adapter._transient_delivery_failures == 1
+    assert session.room_send_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -973,7 +1058,15 @@ async def test_deliver_encrypted_upload_without_keys_is_permanent() -> None:
     )
     session = StubEgressSession(
         encrypted=True,
-        upload_responses=[(SimpleNamespace(content_uri="mxc://hs/up1"), None)],
+        upload_responses=[
+            (
+                SimpleNamespace(
+                    content_uri="mxc://hs/up1",
+                    transport_response=SimpleNamespace(status=200),
+                ),
+                None,
+            )
+        ],
     )
     adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
 
@@ -999,3 +1092,31 @@ def test_transient_error_classifier_matches_transport_shapes() -> None:
 
     ClientError.__module__ = "aiohttp.client_proto"
     assert _is_transient_error(ClientError("aiohttp transport")) is True
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(content_uri="mxc://hs/up1"),
+        SimpleNamespace(content_uri="mxc://", http_status=200),
+        SimpleNamespace(content_uri="mxc://hs/", http_status=200),
+        SimpleNamespace(content_uri="mxc://hs/id?token=bad", http_status=200),
+        SimpleNamespace(errcode="M_UNKNOWN"),
+        SimpleNamespace(
+            content_uri="mxc://hs/up1", http_status=429, retry_after_ms=250
+        ),
+        SimpleNamespace(errcode="M_FORBIDDEN", http_status=502),
+    ],
+)
+async def test_upload_requires_confirmed_http_evidence(response: Any) -> None:
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    session = StubEgressSession(upload_responses=[(response, None)])
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+    with pytest.raises(AdapterSendError) as exc:
+        await adapter.deliver(send_media_result())
+    assert exc.value.transient
+    assert not session.room_send_calls
+    if getattr(response, "http_status", None) == 429:
+        assert exc.value.retry_after_seconds == 0.25

@@ -403,7 +403,13 @@ async def test_upload_returns_response_and_sync_provider(
     async def fake_upload(provider, **kwargs: object):
         uploaded["provider_bytes"] = provider(0, 0)
         uploaded.update(kwargs)
-        return SimpleNamespace(content_uri="mxc://hs/up1"), None
+        return (
+            SimpleNamespace(
+                content_uri="mxc://hs/up1",
+                transport_response=SimpleNamespace(status=200),
+            ),
+            None,
+        )
 
     monkeypatch.setitem(sys.modules, "nio", _nio_module())
     session = MatrixSession(make_matrix_config())
@@ -453,7 +459,9 @@ async def test_upload_requires_open_client() -> None:
 async def test_upload_error_response_intercepts_only_rate_limits() -> None:
     session = MatrixSession(make_matrix_config())
     limited = SimpleNamespace(errcode="M_LIMIT_EXCEEDED")
-    plain = SimpleNamespace(event_id="$sent")
+    plain = SimpleNamespace(
+        event_id="$sent", transport_response=SimpleNamespace(status=200)
+    )
 
     with pytest.raises(_RoomRateLimitIntercept):
         await session._on_upload_error_response(limited)

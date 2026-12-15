@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import logging
 import types
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -796,6 +797,7 @@ class TestRoomStateTracking:
 
             response_mock = MagicMock()
             response_mock.event_id = "$evt_plain"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(
@@ -860,6 +862,7 @@ class TestDeliveryRetry:
                 raise ConnectionError("network error")
             resp = MagicMock()
             resp.event_id = "$retry_success"
+            resp.transport_response = SimpleNamespace(status=200)
             return resp
 
         config = make_matrix_config()
@@ -910,7 +913,9 @@ class TestDeliveryRetry:
             )
 
             with patch("asyncio.sleep", new_callable=AsyncMock):
-                with pytest.raises(AdapterSendError, match="transient retries"):
+                with pytest.raises(
+                    AdapterSendError, match="unconfirmed after 3 attempts"
+                ):
                     await adapter.deliver(result)
 
             assert call_count == 3
@@ -921,18 +926,17 @@ class TestDeliveryRetry:
             await adapter.stop()
 
     async def test_non_transient_no_retry(self, mock_nio) -> None:
-        """Non-transient error (MatrixSendError) raises immediately, no retry."""
+        """A definitive refusal raises immediately, with no retry."""
         from medre.core.rendering.renderer import RenderingResult
 
         call_count = 0
 
-        async def _room_send_non_transient(**kwargs: Any) -> MagicMock:
+        async def _room_send_non_transient(**kwargs: Any) -> Any:
             nonlocal call_count
             call_count += 1
-            resp = MagicMock()
-            # No event_id → triggers MatrixSendError (non-transient)
-            del resp.event_id
-            return resp
+            # nio error shape: no event_id, definitive M_FORBIDDEN errcode
+
+            return SimpleNamespace(status_code="M_FORBIDDEN", http_status=403)
 
         config = make_matrix_config()
         adapter = MatrixAdapter(config)
@@ -947,7 +951,7 @@ class TestDeliveryRetry:
                 target_channel="!room:example.com",
             )
 
-            with pytest.raises(AdapterPermanentError):
+            with pytest.raises(AdapterPermanentError, match="M_FORBIDDEN"):
                 await adapter.deliver(result)
 
             assert call_count == 1
@@ -979,6 +983,7 @@ class TestDeliveryRetry:
 
             response_mock = MagicMock()
             response_mock.event_id = "$diag_evt"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(

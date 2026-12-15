@@ -159,7 +159,11 @@ class TestDeliverRetryLoopSuccess:
     async def test_first_attempt_success_returns_result(self) -> None:
         session = MagicMock()
         session.is_room_member.return_value = True
-        session.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent-1"))
+        session.room_send = AsyncMock(
+            return_value=SimpleNamespace(
+                event_id="$sent-1", transport_response=SimpleNamespace(status=200)
+            )
+        )
         adapter = _make_adapter_with_session(mock_client=session)
 
         result = await adapter.deliver(_make_result())

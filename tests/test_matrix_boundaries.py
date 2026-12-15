@@ -278,6 +278,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-001"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -313,6 +314,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-002"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -356,6 +358,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-003"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -514,45 +517,184 @@ class TestMatrixDeliveryNioResponseHardening:
         with pytest.raises(AdapterPermanentError, match="M_FORBIDDEN"):
             await adapter.deliver(result)
 
-    async def test_none_event_id_raises_permanent(self) -> None:
-        """event_id=None is treated as a permanent delivery failure."""
+    @pytest.mark.parametrize(
+        "make_response",
+        [make_room_send_response_none_event_id, make_room_send_response_empty_event_id],
+    )
+    async def test_malformed_event_id_is_uncertain_transient(
+        self, make_response: Any
+    ) -> None:
+        """A success shape without a usable event ID proves nothing.
+
+        The send may or may not have been recorded, so the outcome is
+        unconfirmed: transient, never a definitive permanent failure.
+        """
+        config = _make_matrix_config()
+        adapter = MatrixAdapter(config)
+
+        mock_client = MagicMock()
+        mock_client.room_send = AsyncMock(return_value=make_response())
+        _wire_mock_session(adapter, mock_client, config=config)
+
+        result = RenderingResult(
+            event_id="evt-malformed-id",
+            target_adapter="matrix-1",
+            target_channel="!room:server",
+            payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+        )
+        with pytest.raises(AdapterSendError, match="unconfirmed") as excinfo:
+            await adapter.deliver(result)
+        assert excinfo.value.transient is True
+        assert adapter._permanent_delivery_failures == 0
+
+    async def test_server_5xx_error_response_is_uncertain_transient(self) -> None:
+        """A 5xx error response does not prove the send was rejected.
+
+        Homeserver or gateway 5xx answers carry no evidence about whether the
+        event was recorded, so the outcome surfaces transient instead of
+        terminating durable delivery as permanent.
+        """
         config = _make_matrix_config()
         adapter = MatrixAdapter(config)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(
-            return_value=make_room_send_response_none_event_id()
+            return_value=make_room_send_error("M_UNKNOWN", http_status=502)
         )
         _wire_mock_session(adapter, mock_client, config=config)
 
         result = RenderingResult(
-            event_id="evt-none",
+            event_id="evt-gateway-5xx",
             target_adapter="matrix-1",
             target_channel="!room:server",
             payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
         )
-        with pytest.raises(AdapterPermanentError, match="empty/missing event_id"):
+        with pytest.raises(AdapterSendError, match="unconfirmed") as excinfo:
             await adapter.deliver(result)
+        assert excinfo.value.transient is True
+        assert mock_client.room_send.await_count == 1
+        assert adapter._permanent_delivery_failures == 0
 
-    async def test_empty_event_id_raises_permanent(self) -> None:
-        """event_id='' is treated as a permanent delivery failure."""
+    async def test_4xx_error_response_without_permanent_errcode_is_permanent(
+        self,
+    ) -> None:
+        """A definitive 4xx rejection is permanent even for unknown errcodes.
+
+        The pinned SDK runs with ``max_timeouts=0``, so the 4xx cannot have
+        superseded an accepted earlier attempt: the rejection is provable.
+        """
         config = _make_matrix_config()
         adapter = MatrixAdapter(config)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(
-            return_value=make_room_send_response_empty_event_id()
+            return_value=make_room_send_error("M_TOO_LARGE", http_status=413)
         )
         _wire_mock_session(adapter, mock_client, config=config)
 
         result = RenderingResult(
-            event_id="evt-empty",
+            event_id="evt-too-large",
             target_adapter="matrix-1",
             target_channel="!room:server",
             payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
         )
-        with pytest.raises(AdapterPermanentError, match="empty/missing event_id"):
+        with pytest.raises(AdapterPermanentError, match="M_TOO_LARGE"):
             await adapter.deliver(result)
+        assert adapter._permanent_delivery_failures == 1
+
+    async def test_success_shaped_response_over_5xx_is_uncertain_transient(
+        self,
+    ) -> None:
+        """A success-shaped body over a 5xx transport response is not proof.
+
+        The pinned SDK builds the response object from the parsed body
+        regardless of transport status, so delivery confirmation must also
+        require a 2xx transport response.
+        """
+        config = _make_matrix_config()
+        adapter = MatrixAdapter(config)
+
+        mock_client = MagicMock()
+        mock_client.room_send = AsyncMock(
+            return_value=SimpleNamespace(
+                event_id="$evt-shape-5xx",
+                transport_response=SimpleNamespace(status=503),
+            )
+        )
+        _wire_mock_session(adapter, mock_client, config=config)
+
+        result = RenderingResult(
+            event_id="evt-shape-5xx",
+            target_adapter="matrix-1",
+            target_channel="!room:server",
+            payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+        )
+        with pytest.raises(AdapterSendError, match="unconfirmed") as excinfo:
+            await adapter.deliver(result)
+        assert excinfo.value.transient is True
+        assert adapter._permanent_delivery_failures == 0
+
+    async def test_success_shaped_response_over_4xx_is_permanent(self) -> None:
+        """A success-shaped body over a 4xx transport response is a refusal."""
+        config = _make_matrix_config()
+        adapter = MatrixAdapter(config)
+
+        mock_client = MagicMock()
+        mock_client.room_send = AsyncMock(
+            return_value=SimpleNamespace(
+                event_id="$evt-shape-4xx",
+                transport_response=SimpleNamespace(status=403),
+            )
+        )
+        _wire_mock_session(adapter, mock_client, config=config)
+
+        result = RenderingResult(
+            event_id="evt-shape-4xx",
+            target_adapter="matrix-1",
+            target_channel="!room:server",
+            payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+        )
+        with pytest.raises(AdapterPermanentError, match="HTTP 403"):
+            await adapter.deliver(result)
+
+    async def test_response_decoding_exception_is_uncertain_transient(
+        self, monkeypatch: Any
+    ) -> None:
+        """A decode fault after the send boundary proves nothing.
+
+        ``UnicodeDecodeError`` while decoding the homeserver's response leaves
+        the recorded outcome unknown; the retry with the same deterministic
+        transaction ID is idempotent, so the outcome is transient, never a
+        definitive permanent failure.
+        """
+        import medre.adapters.matrix.adapter as _adapter_mod
+
+        async def _instant_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(_adapter_mod.asyncio, "sleep", _instant_sleep)
+
+        config = _make_matrix_config()
+        adapter = MatrixAdapter(config)
+
+        mock_client = MagicMock()
+        mock_client.room_send = AsyncMock(
+            side_effect=UnicodeDecodeError("b", b"", 0, 1, "x")
+        )
+        _wire_mock_session(adapter, mock_client, config=config)
+
+        result = RenderingResult(
+            event_id="evt-decode-fault",
+            target_adapter="matrix-1",
+            target_channel="!room:server",
+            payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+        )
+        with pytest.raises(AdapterSendError, match="unconfirmed") as excinfo:
+            await adapter.deliver(result)
+        assert excinfo.value.transient is True
+        assert mock_client.room_send.await_count == 3
+        assert adapter._permanent_delivery_failures == 0
+        assert adapter._transient_delivery_failures == 3
 
     async def test_client_not_connected_raises(self) -> None:
         """deliver raises AdapterPermanentError when session is not initialized —
@@ -587,7 +729,7 @@ class TestMatrixDeliveryNioResponseHardening:
             await adapter.deliver(result)
 
     async def test_failed_delivery_does_not_persist_native_ref(self) -> None:
-        """When deliver() raises AdapterPermanentError, no native ref is returned."""
+        """When deliver() raises without confirmation, no native ref is returned."""
         config = _make_matrix_config()
         adapter = MatrixAdapter(config)
 
@@ -604,7 +746,7 @@ class TestMatrixDeliveryNioResponseHardening:
             payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
         )
         # Must raise, not silently return a bad native ref
-        with pytest.raises(AdapterPermanentError):
+        with pytest.raises(AdapterSendError):
             await adapter.deliver(result)
 
     async def test_duplicate_annotation_is_permanent(self) -> None:
@@ -703,6 +845,7 @@ class TestMatrixDeliveryIgnoreUnverifiedDevices:
 
         class _FakeResponse:
             event_id = "$evt-iud-default"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -728,6 +871,7 @@ class TestMatrixDeliveryIgnoreUnverifiedDevices:
 
         class _FakeResponse:
             event_id = "$evt-iud-true"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -1013,3 +1157,36 @@ class TestStartFailureCleanup:
         await adapter._on_room_message(event_dict)
 
         assert inbound_collector.events == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(event_id="$unconfirmed"),
+        SimpleNamespace(event_id=17, http_status=200),
+        SimpleNamespace(event_id="not-an-event", http_status=200),
+        SimpleNamespace(event_id="$", http_status=200),
+        SimpleNamespace(event_id="$bad id", http_status=200),
+        SimpleNamespace(event_id="$bad\n", http_status=200),
+        SimpleNamespace(event_id="$" + "x" * 255, http_status=200),
+        SimpleNamespace(event_id="$limited", http_status=429, retry_after_ms=250),
+        SimpleNamespace(errcode="M_FORBIDDEN", http_status=502),
+    ],
+)
+async def test_room_handoff_requires_consistent_http_evidence(response) -> None:
+    config = _make_matrix_config()
+    adapter = MatrixAdapter(config)
+    client = MagicMock()
+    client.room_send = AsyncMock(return_value=response)
+    _wire_mock_session(adapter, client, config=config)
+    result = RenderingResult(
+        event_id="evt-evidence",
+        target_adapter="matrix-1",
+        target_channel="!room:server",
+        payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+    )
+    with pytest.raises(AdapterSendError) as exc:
+        await adapter.deliver(result)
+    assert exc.value.transient
+    if getattr(response, "http_status", None) == 429:
+        assert exc.value.retry_after_seconds == 0.25

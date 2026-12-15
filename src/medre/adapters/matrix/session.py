@@ -52,7 +52,9 @@ from medre.adapters.matrix.errors import (
     MATRIX_PERMANENT_ERRCODES,
     MatrixAttachmentFetchDeferredError,
     MatrixConnectionError,
+    error_http_status,
     is_nio_rate_limited_response,
+    response_errcode,
 )
 from medre.adapters.matrix.identity import (
     MatrixCrossSigningDiagnostics,
@@ -664,28 +666,46 @@ class MatrixSession:
                     return True
         return False
 
-    def encryption_state_known(self, room_id: str) -> bool:
-        """``True`` when the room's encryption state is affirmatively
-        established.
+    async def room_encryption_server_state(self, room_id: str) -> RoomEncryptionState:
+        """Query the room's ``m.room.encryption`` state from the homeserver.
 
-        Established means session-tracked (``encrypted``/``plaintext``) or
-        the client reports the room with a known ``encrypted`` flag.
-        ``False`` means *not yet established* — callers must distinguish
-        that from an affirmatively unencrypted room before classifying a
-        policy refusal as permanent.
+        Returns ``"encrypted"`` when the server reports the state event
+        present, ``"plaintext"`` only when the room-scoped lookup is
+        affirmatively answered with ``M_NOT_FOUND`` together with HTTP 404,
+        and ``"unknown"`` for every other outcome — transport faults, other
+        errcodes, rate limits, a missing client, or an SDK without the
+        state-query API. Callers MUST treat ``"unknown"`` as fail-closed:
+        it never establishes either policy branch on its own.
+
+        The local room projection can lag the server during the join and
+        initial-sync window — nio rooms carry ``encrypted=False`` until the
+        server's ``m.room.encryption`` event is applied — so a local
+        ``encrypted == False`` never establishes a plaintext policy decision
+        on its own; this lookup is the affirmative evidence path.
         """
-        if self.room_state(room_id) in ("encrypted", "plaintext"):
-            return True
-        if self._client is not None:
-            rooms = getattr(self._client, "rooms", None)
-            if rooms is not None and isinstance(rooms, dict):
-                room_obj = rooms.get(room_id)
-                if (
-                    room_obj is not None
-                    and getattr(room_obj, "encrypted", None) is not None
-                ):
-                    return True
-        return False
+        client = self._client
+        if client is None:
+            return "unknown"
+        lookup = getattr(client, "room_get_state_event", None)
+        if not callable(lookup):
+            return "unknown"
+        try:
+            response = await lookup(room_id, "m.room.encryption")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Transport faults, non-awaitable test doubles, SDK differences:
+            # no evidence either way.
+            return "unknown"
+        if self._client is not client:
+            return "unknown"
+        if response_errcode(response) == "M_NOT_FOUND":
+            return "plaintext" if error_http_status(response) == 404 else "unknown"
+        content = getattr(response, "content", None)
+        status = error_http_status(response)
+        if isinstance(content, dict) and status is not None and 200 <= status <= 299:
+            return "encrypted"
+        return "unknown"
 
     def _peer_device_members(self, room_id: str) -> tuple[str, ...] | None:
         """Read the complete recipient set used by the pinned SDK's send path."""
@@ -1912,21 +1932,20 @@ class MatrixSession:
             self._client.add_response_callback(
                 self._on_sync_response, sync_response_cls
             )
-        room_send_error_cls = getattr(nio, "RoomSendError", None)
-        if room_send_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_room_send_error_response, room_send_error_cls
-            )
-        room_redact_error_cls = getattr(nio, "RoomRedactError", None)
-        if room_redact_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_room_redact_error_response, room_redact_error_cls
-            )
-        upload_error_cls = getattr(nio, "UploadError", None)
-        if upload_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_upload_error_response, upload_error_cls
-            )
+        # The SDK can parse a success-shaped body over HTTP 429. Intercept
+        # both response shapes before its internal retry loop sleeps.
+        for names, callback in (
+            (("RoomSendError", "RoomSendResponse"), self._on_room_send_error_response),
+            (
+                ("RoomRedactError", "RoomRedactResponse"),
+                self._on_room_redact_error_response,
+            ),
+            (("UploadError", "UploadResponse"), self._on_upload_error_response),
+        ):
+            for name in names:
+                response_cls = getattr(nio, name, None)
+                if response_cls is not None:
+                    self._client.add_response_callback(callback, response_cls)
         if not self._durable_sync_enabled:
             await self._load_classic_checkpoint()
 

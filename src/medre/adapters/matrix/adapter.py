@@ -62,9 +62,11 @@ from medre.adapters.matrix.errors import (
     MatrixMediaUnavailableError,
     MatrixSendError,
 )
+from medre.adapters.matrix.errors import error_http_status as _error_http_status
 from medre.adapters.matrix.errors import (
     is_nio_rate_limited_response as _is_nio_rate_limited_response,
 )
+from medre.adapters.matrix.errors import response_errcode as _response_errcode
 from medre.adapters.matrix.errors import (
     retry_after_seconds_from_ms as _retry_after_seconds_from_ms,
 )
@@ -86,7 +88,7 @@ from medre.adapters.matrix.relations import (
     extract_matrix_relation,
     matrix_content_layers,
 )
-from medre.adapters.matrix.session import MatrixSession
+from medre.adapters.matrix.session import _MXC_URI_PATTERN, MatrixSession
 from medre.adapters.matrix.startup_info import build_startup_info
 from medre.config.adapters.matrix import MatrixConfig
 
@@ -114,6 +116,19 @@ _MATRIX_CAPABILITIES = AdapterCapabilities(
 _MAX_DELIVERY_RETRIES: int = 3
 _DELIVERY_BACKOFF_BASE: float = 0.5  # 500ms
 _DELIVERY_BACKOFF_JITTER: float = 0.25
+
+
+class _NioUncertainOutcomeError(Exception):
+    """Internal sentinel for nio error responses that prove nothing.
+
+    Raised inside the retry loop when ``room_send``/``room_redact`` returns
+    an error response whose transport evidence cannot establish whether the
+    event was recorded (5xx, unparseable gateway bodies, no usable HTTP
+    status). The loop converts it to
+    :class:`AdapterSendError(transient=True)` so durable delivery retries
+    with the same deterministic transaction ID instead of terminating.
+    Not exposed outside this module.
+    """
 
 
 class _NioRateLimitError(Exception):
@@ -189,22 +204,21 @@ def _is_transient_error(exc: BaseException) -> bool:
 
 
 def _is_nio_permanent_response(response: Any) -> bool:
-    """Return True if a nio response indicates a permanent error.
+    """Return True if a nio response carries a definitive refusal.
 
-    Checks for errcodes in :data:`MATRIX_PERMANENT_ERRCODES` (including
-    ``M_FORBIDDEN``, ``M_NOT_FOUND``, ``M_DUPLICATE_ANNOTATION``, etc.)
-    or ``NOT_FOUND``/``FORBIDDEN`` in the string representation, on
-    response objects that lack an ``event_id``.
+    Matrix application errcodes in :data:`MATRIX_PERMANENT_ERRCODES`
+    (including ``M_FORBIDDEN``, ``M_NOT_FOUND``, ``M_DUPLICATE_ANNOTATION``)
+    without HTTP evidence can identify a concrete rejection. When HTTP
+    evidence exists it takes precedence: a non-rate-limited 4xx refuses the
+    current request, while a gateway failure cannot prove rejection even if
+    its body names a permanent errcode. A refusal does not settle an earlier
+    uncertain attempt.
     """
-    if hasattr(response, "event_id"):
-        return False
-    errcode = str(getattr(response, "errcode", "") or "").upper()
-    if errcode in MATRIX_PERMANENT_ERRCODES:
-        return True
-    msg = str(response).upper()
-    if "NOT_FOUND" in msg or "FORBIDDEN" in msg:
-        return True
-    return False
+    http_status = _error_http_status(response)
+    if http_status is not None:
+        # A contradictory body cannot turn a gateway failure into proof of refusal.
+        return 400 <= http_status < 500 and http_status != 429
+    return _response_errcode(response) in MATRIX_PERMANENT_ERRCODES
 
 
 def _matrix_txn_id(result: RenderingResult, room_id: str) -> str:
@@ -805,12 +819,10 @@ class MatrixAdapter(AdapterContract):
     ) -> None:
         """Enforce the configured room-encryption send policy for *room_id*.
 
-        Three layers, all consuming the caller's single
-        :meth:`~MatrixSession.is_room_encrypted` read for this delivery
-        (session room-state cache first, then the client's normalized
-        room state).  Reading the state once per delivery keeps the safety
-        decision and any subsequent encrypted upload from seeing
-        conflicting snapshots if a sync lands between them.
+        Three layers consume the caller's encryption snapshot (session
+        room-state cache first, then the client's normalized room state).
+        A changed snapshot during confirmation defers rather than authorizes
+        delivery on the old state. Media revalidates it at upload boundaries.
 
         * Peer-device trust (``peer_trust=True``) — only an explicitly
           selected ``strict`` policy evaluates peer-device trust on encrypted
@@ -820,11 +832,18 @@ class MatrixAdapter(AdapterContract):
           passes ``peer_trust=False`` and does not carry encrypted content.
         * ``require_encrypted_rooms=True`` — fail closed.  The send is
           refused unless crypto is active *and* the room is affirmatively
-          established as encrypted.  Known plaintext rooms are rejected
-          permanently.  Unknown-encryption rooms are refused transiently so
-          durable delivery can retry after sync establishes room state; a
-          crypto-unavailable session (``e2ee_optional`` fallback) never sends
-          at all rather than silently downgrading to plaintext.
+          established as encrypted.  Session-tracked plaintext and plaintext
+          confirmed by a room-scoped ``m.room.encryption`` lookup answered
+          ``M_NOT_FOUND`` over HTTP 404 are rejected permanently.  A local
+          ``encrypted == False`` is never affirmative plaintext evidence —
+          nio rooms carry that default until the server's encryption event
+          is applied — so every other unencrypted read is confirmed against
+          the server, and unknown verdicts, present server-side encryption
+          events, or membership lost during the awaited lookup defer the
+          send transiently so durable delivery can retry after the
+          session's state converges; a crypto-unavailable session
+          (``e2ee_optional`` fallback) never sends at all rather than
+          silently downgrading to plaintext.
         * ``require_encrypted_rooms=False`` — the inverse safeguard
           only: an encrypted room must not be sent to with inactive
           crypto.  Plaintext/unknown rooms send as before.
@@ -834,7 +853,7 @@ class MatrixAdapter(AdapterContract):
         room_id:
             The target room ID.
         room_encrypted:
-            The caller's single room-encryption read for this delivery,
+            The caller's room-encryption snapshot for this delivery,
             consumed by all policy layers below.
         peer_trust:
             Whether the peer-device verification policy applies to this
@@ -849,11 +868,16 @@ class MatrixAdapter(AdapterContract):
             and strict peer-device trust refusals are reported with
             ``transient=True`` so durable work can retry.
         """
-        if self._session is None:
+        session = self._session
+        if session is None:
             return
 
         if peer_trust and self._config.verification_policy == "strict":
             await self._check_peer_device_trust(room_id, room_encrypted=room_encrypted)
+            if self._session is not session:
+                raise MatrixSendError(
+                    "Matrix session changed during trust check", transient=True
+                )
 
         if self._config.require_encrypted_rooms:
             if not self._session.crypto_enabled:
@@ -863,7 +887,44 @@ class MatrixAdapter(AdapterContract):
                     transient=False,
                 )
             if not room_encrypted:
-                if self._session.encryption_state_known(room_id):
+                # A local False is never affirmative plaintext evidence: nio
+                # rooms carry encrypted=False until the server's
+                # m.room.encryption event reaches the local projection, so
+                # the join/initial-sync window cannot distinguish plaintext
+                # from not-yet-known. Session-tracked plaintext stays
+                # authoritative; anything else is confirmed against the
+                # server before a permanent refusal, and uncertainty defers.
+                if self._session.room_state(room_id) == "plaintext":
+                    raise MatrixSendError(
+                        f"Matrix room {room_id} is not established as encrypted; "
+                        "require_encrypted_rooms=True refuses plaintext and "
+                        "unverified rooms",
+                        transient=False,
+                    )
+                server_state = await session.room_encryption_server_state(room_id)
+                if self._session is not session:
+                    raise MatrixSendError(
+                        "Matrix session changed during confirmation; defers the send",
+                        transient=True,
+                    )
+                # Re-read the live client after the awaited lookup: a sync
+                # landing meanwhile may establish encryption, and a client
+                # replacement may have dropped membership.
+                if not self._session.is_room_member(room_id):
+                    raise MatrixSendError(
+                        f"Matrix room {room_id} membership is not established "
+                        "after encryption-state confirmation; "
+                        "require_encrypted_rooms=True defers the send",
+                        transient=True,
+                    )
+                if self._session.is_room_encrypted(room_id):
+                    # Do not authorize using a stale plaintext snapshot (or
+                    # skip the strict trust gate). Retry with the new state.
+                    raise MatrixSendError(
+                        "Matrix room encryption changed during confirmation; defers the send",
+                        transient=True,
+                    )
+                if server_state == "plaintext":
                     raise MatrixSendError(
                         f"Matrix room {room_id} is not established as encrypted; "
                         "require_encrypted_rooms=True refuses plaintext and "
@@ -987,9 +1048,8 @@ class MatrixAdapter(AdapterContract):
         On success, returns an :class:`AdapterHandoffResult` populated
         with the ``event_id`` from the homeserver's response (for a
         redaction, the redaction event's own ID, so its native ref
-        records to the canonical mutation event).  If the response lacks
-        an ``event_id``, the result is returned without one (the
-        pipeline will not store a native ref in that case).
+        records to the canonical mutation event). A usable event ID and
+        successful HTTP status are required for confirmation.
 
         Implements bounded retry for transient network errors:
         up to 3 attempts with exponential backoff (500ms, 1s, 2s, +-25% jitter).
@@ -1127,16 +1187,21 @@ class MatrixAdapter(AdapterContract):
         txn_id: str,
         redacts_event_id: str | None,
         wire_content: dict[str, Any] | None,
+        media_encryption: bool | None = None,
     ) -> AdapterHandoffResult:
         """Send one room operation with the shared bounded retry policy.
 
         The single retry loop and error classification for redactions,
-        plain sends, and post-upload media sends: transient network errors
-        back off up to :data:`_MAX_DELIVERY_RETRIES` attempts with the
-        deterministic transaction id; rate limits surface immediately as
-        structured transient hints; permanent responses raise without
-        retry.  ``redacts_event_id`` selects the redaction path;
-        ``wire_content`` is required for send paths.
+        plain sends, and post-upload media sends: transport-level faults
+        and send-boundary exceptions back off up to
+        :data:`_MAX_DELIVERY_RETRIES` attempts with the deterministic
+        transaction id; rate limits and outcomes the transport evidence
+        cannot confirm (5xx, unparseable gateway bodies, success shapes
+        without a usable event ID) surface immediately as transient
+        unconfirmed results; definitive refusals — permanent Matrix
+        errcodes, 4xx responses, success-shaped bodies over 4xx transport
+        responses — raise without retry.  ``redacts_event_id`` selects the
+        redaction path; ``wire_content`` is required for send paths.
         """
         is_redaction = redacts_event_id is not None
         last_exc: BaseException | None = None
@@ -1144,6 +1209,17 @@ class MatrixAdapter(AdapterContract):
         if session is None:
             raise AdapterPermanentError("session is not initialized")
         for attempt in range(_MAX_DELIVERY_RETRIES):
+            if self._session is not session or (
+                media_encryption is not None
+                and (
+                    session.is_room_encrypted(room_id) != media_encryption
+                    or (media_encryption and not session.crypto_enabled)
+                )
+            ):
+                raise AdapterSendError(
+                    "Matrix room or session changed before handoff; retry with fresh state",
+                    transient=True,
+                )
             try:
                 if is_redaction:
                     response = await session.room_redact(
@@ -1165,30 +1241,58 @@ class MatrixAdapter(AdapterContract):
                 # classification: RoomSendResponse and RoomRedactResponse
                 # both carry event_id; RoomSendError/RoomRedactError and
                 # other error responses do not.
+                if _is_nio_rate_limited_response(response):
+                    retry_ms = getattr(response, "retry_after_ms", None)
+                    raise _NioRateLimitError(str(response), retry_after_ms=retry_ms)
                 if not hasattr(response, "event_id"):
-                    # Rate-limit response → transient, surface immediately
-                    if _is_nio_rate_limited_response(response):
-                        retry_ms = getattr(response, "retry_after_ms", None)
-                        raise _NioRateLimitError(str(response), retry_after_ms=retry_ms)
 
-                    # Permanent error response (M_FORBIDDEN, M_NOT_FOUND, etc.)
+                    errcode = _response_errcode(response)
+                    err_msg = str(response)
+                    if errcode:
+                        err_msg = f"{errcode}: {err_msg}"
+
+                    # Definitive refusal (permanent errcode, or a 4xx the
+                    # pinned SDK cannot have retried internally).
                     if _is_nio_permanent_response(response):
-                        err_msg = str(response)
-                        if hasattr(response, "errcode") and response.errcode:
-                            err_msg = f"{response.errcode}: {err_msg}"
                         raise AdapterPermanentError(err_msg)
 
-                    # Unknown error response — treat as permanent
-                    err_msg = str(response)
-                    if hasattr(response, "errcode") and response.errcode:
-                        err_msg = f"{response.errcode}: {err_msg}"
-                    raise AdapterPermanentError(err_msg)
+                    # 5xx, unparseable gateway bodies, and responses without
+                    # usable transport status prove nothing about whether the
+                    # event was recorded. Classify the outcome uncertain:
+                    # surface transient so the durable scheduler can retry
+                    # with the same deterministic transaction ID.
+                    raise _NioUncertainOutcomeError(err_msg)
 
                 event_id = response.event_id
-                if not event_id:
-                    raise AdapterPermanentError(
-                        "homeserver returned empty/missing event_id; "
-                        "delivery may not have been recorded"
+                if (
+                    not isinstance(event_id, str)
+                    or not event_id.startswith("$")
+                    or not 2 <= len(event_id) <= 255
+                    or not event_id.isascii()
+                    or not event_id.isprintable()
+                    or " " in event_id
+                ):
+                    # A success-shaped response without a usable event ID
+                    # confirms nothing: the event may or may not have been
+                    # recorded. The outcome is uncertain, not definitively
+                    # failed.
+                    raise _NioUncertainOutcomeError(
+                        "homeserver returned malformed event_id"
+                    )
+                transport_status = _error_http_status(response)
+                if transport_status is None or not 200 <= transport_status <= 299:
+                    # A success-shaped body over a non-2xx transport response
+                    # is not a delivery confirmation. A 4xx proves the
+                    # rejection (the pinned SDK cannot retry internally);
+                    # anything else stays uncertain.
+                    err_msg = str(response)
+                    if transport_status is not None and 400 <= transport_status < 500:
+                        raise AdapterPermanentError(
+                            f"Matrix send rejected (HTTP {transport_status}): "
+                            f"{err_msg}"
+                        )
+                    raise _NioUncertainOutcomeError(
+                        f"success-shaped response over HTTP {transport_status}"
                     )
                 operation_metadata: dict[str, object] = {
                     "schema_version": MATRIX_NATIVE_SCHEMA_VERSION,
@@ -1208,16 +1312,31 @@ class MatrixAdapter(AdapterContract):
 
             except MatrixSendError as exc:
                 # Session-layer error → convert to runtime boundary error.
-                if exc.transient:
+                if exc.transient or last_exc is not None:
                     self._transient_delivery_failures += 1
                     raise AdapterSendError(str(exc), transient=True) from exc
                 else:
                     self._permanent_delivery_failures += 1
                     raise AdapterPermanentError(str(exc)) from exc
-            except AdapterPermanentError:
-                # Non-transient — raise immediately
+            except AdapterPermanentError as exc:
+                if last_exc is not None:
+                    self._transient_delivery_failures += 1
+                    raise AdapterSendError(
+                        "Matrix retry refused after an earlier unconfirmed outcome",
+                        transient=True,
+                    ) from exc
                 self._permanent_delivery_failures += 1
                 raise
+            except _NioUncertainOutcomeError as exc:
+                # The homeserver answered without evidence that either proves
+                # success or proves rejection. Surface transient immediately:
+                # the deterministic transaction ID makes any durable retry
+                # idempotent, so the durable scheduler owns the retry timing.
+                self._transient_delivery_failures += 1
+                raise AdapterSendError(
+                    f"Matrix send outcome unconfirmed ({exc})",
+                    transient=True,
+                ) from exc
             except _NioRateLimitError as exc:
                 # Rate-limit (M_LIMIT_EXCEEDED / HTTP 429) — do NOT sleep here.
                 # Record the server-directed window for sibling deliveries and
@@ -1264,27 +1383,29 @@ class MatrixAdapter(AdapterContract):
                         "MEDRE's local nio device trust must be established before retrying",
                         transient=True,
                     ) from exc
-                if _is_transient_error(exc):
-                    self._transient_delivery_failures += 1
-                    if attempt < _MAX_DELIVERY_RETRIES - 1:
-                        delay = _DELIVERY_BACKOFF_BASE * (2**attempt)
-                        jitter = delay * _DELIVERY_BACKOFF_JITTER
-                        actual_delay = max(0.0, delay + random.uniform(-jitter, jitter))
-                        await asyncio.sleep(actual_delay)
-                        continue
-                    # Exhausted retries — still transient so pipeline may
-                    # retry at its own level.  Do NOT increment the
-                    # permanent-delivery counter; this is a transient
-                    # exhaustion, not a permanent failure.
-                    raise AdapterSendError(
-                        f"Delivery failed after {_MAX_DELIVERY_RETRIES} "
-                        f"transient retries: {exc}",
-                        transient=True,
-                    ) from exc
-                else:
-                    # Non-transient unexpected error
-                    self._permanent_delivery_failures += 1
-                    raise AdapterPermanentError(str(exc)) from exc
+                # Every other exception surfaced after the SDK send boundary
+                # was entered — transport faults, response decoding errors
+                # (including ``UnicodeDecodeError``), callback faults — is an
+                # uncertain outcome: the event may still have been recorded.
+                # Back off and retry with the same deterministic transaction
+                # ID (the homeserver deduplicates); never claim a definitive
+                # failure the evidence cannot support.
+                self._transient_delivery_failures += 1
+                if attempt < _MAX_DELIVERY_RETRIES - 1:
+                    delay = _DELIVERY_BACKOFF_BASE * (2**attempt)
+                    jitter = delay * _DELIVERY_BACKOFF_JITTER
+                    actual_delay = max(0.0, delay + random.uniform(-jitter, jitter))
+                    await asyncio.sleep(actual_delay)
+                    continue
+                # Exhausted retries — still transient so pipeline may retry
+                # at its own level.  Do NOT increment the permanent-delivery
+                # counter; this is an unconfirmed outcome, not a proven
+                # failure.
+                raise AdapterSendError(
+                    f"Delivery outcome unconfirmed after {_MAX_DELIVERY_RETRIES} "
+                    f"attempts: {exc}",
+                    transient=True,
+                ) from exc
 
         # Safety net: if loop exhausts without raising, classify as permanent. Currently unreachable.
         raise AdapterPermanentError(f"Delivery failed: {last_exc}") from last_exc
@@ -1333,10 +1454,10 @@ class MatrixAdapter(AdapterContract):
                         f"Failed to auto-join configured room {room_id}"
                     )
 
-        # One room-encryption read per delivery: the safety gate and the
-        # upload's encrypt decision must consume the same snapshot, so a
-        # sync landing between them cannot flip plaintext/encrypted mode.
-        room_encrypted = bool(self._session.is_room_encrypted(room_id))
+        # Bind the policy and upload to one encryption snapshot. Recheck
+        # after awaited work; a changed snapshot requires a new attempt.
+        session = self._session
+        room_encrypted = bool(session.is_room_encrypted(room_id))
         try:
             await self._check_encrypted_room_safety(
                 room_id, room_encrypted=room_encrypted
@@ -1349,6 +1470,7 @@ class MatrixAdapter(AdapterContract):
         self._defer_for_outbound_cooldown()
 
         timeout = float(seam.policy.transfer_timeout_seconds)
+        upload_entered = False
         try:
             async with seam.permits.acquire():
                 stored = await asyncio.wait_for(
@@ -1370,15 +1492,28 @@ class MatrixAdapter(AdapterContract):
                     if isinstance(mime, str) and mime
                     else "application/octet-stream"
                 )
-                response, keys = await asyncio.wait_for(
-                    self._session.upload_media(
+                # Permit acquisition and content loading can yield to sync or
+                # reconnect. Refuse a stale policy snapshot before bytes move.
+                if (
+                    self._session is not session
+                    or session.is_room_encrypted(room_id) != room_encrypted
+                    or (room_encrypted and not session.crypto_enabled)
+                ):
+                    raise MatrixSendError(
+                        "Matrix room or session changed before upload; retry with fresh state",
+                        transient=True,
+                    )
+                # Past this line the SDK upload boundary is entered: any
+                # exception the upload raises leaves the storage outcome
+                # unknown.
+                upload_entered = True
+                async with asyncio.timeout(timeout):
+                    response, keys = await session.upload_media(
                         data=stored.data,
                         content_type=content_type,
                         filename=filename,
                         encrypt=room_encrypted,
-                    ),
-                    timeout=timeout,
-                )
+                    )
         except AttachmentContentUnavailableError as exc:
             raise AdapterPermanentError(f"attachment_unavailable:{exc.reason}") from exc
         except AttachmentTransferPermitTimeoutError as exc:
@@ -1403,41 +1538,66 @@ class MatrixAdapter(AdapterContract):
                 raise AdapterSendError(
                     f"media upload transport failure: {exc}", transient=True
                 ) from exc
+            if upload_entered:
+                # Exceptions surfaced after the SDK upload boundary was
+                # entered — response decoding faults, SDK contract errors —
+                # prove nothing about whether the bytes were stored. Surface
+                # the outcome uncertain so the durable scheduler owns the
+                # retry instead of claiming a definitive failure; the room
+                # handoff below still gates what any recipient ever sees.
+                self._transient_delivery_failures += 1
+                raise AdapterSendError(
+                    f"media upload outcome unconfirmed: {exc}", transient=True
+                ) from exc
+            # Pre-upload seam faults (permit, content load) never moved
+            # bytes, so a definitive failure claim is sound here.
             self._permanent_delivery_failures += 1
             raise AdapterPermanentError(str(exc)) from exc
 
         self._outbound_attachment_transfers += 1
 
+        if _is_nio_rate_limited_response(response):
+            self._transient_delivery_failures += 1
+            self._outbound_rate_limit_events += 1
+            retry_after_seconds = _retry_after_seconds_from_ms(
+                getattr(response, "retry_after_ms", None)
+            )
+            self._remember_outbound_cooldown(retry_after_seconds)
+            raise AdapterSendError(
+                f"Matrix upload rate-limited: {response}",
+                transient=True,
+                retry_after_seconds=retry_after_seconds,
+            )
+
         content_uri = getattr(response, "content_uri", None)
-        if not content_uri:
-            if _is_nio_rate_limited_response(response):
-                self._transient_delivery_failures += 1
-                self._outbound_rate_limit_events += 1
-                retry_after_seconds = _retry_after_seconds_from_ms(
-                    getattr(response, "retry_after_ms", None)
-                )
-                self._remember_outbound_cooldown(retry_after_seconds)
-                raise AdapterSendError(
-                    f"Matrix upload rate-limited: {response}",
-                    transient=True,
-                    retry_after_seconds=retry_after_seconds,
-                )
-            err_msg = str(response)
-            errcode = getattr(response, "errcode", None)
-            if errcode:
-                err_msg = f"{errcode}: {err_msg}"
-            http_status = getattr(response, "status_code", None)
-            if not isinstance(http_status, int):
-                transport_response = getattr(response, "transport_response", None)
-                http_status = getattr(transport_response, "status", None)
-            if isinstance(http_status, int) and 500 <= http_status <= 599:
-                self._transient_delivery_failures += 1
-                raise AdapterSendError(
-                    f"media upload transient failure (HTTP {http_status}): {err_msg}",
-                    transient=True,
-                )
+        transport_status = _error_http_status(response)
+        if _is_nio_permanent_response(response):
             self._permanent_delivery_failures += 1
-            raise AdapterPermanentError(f"media upload failed: {err_msg}")
+            raise AdapterPermanentError(f"media upload failed: {response}")
+        if (
+            transport_status is None
+            or not 200 <= transport_status <= 299
+            or not isinstance(content_uri, str)
+            or _MXC_URI_PATTERN.fullmatch(content_uri) is None
+        ):
+            self._transient_delivery_failures += 1
+            raise AdapterSendError(
+                f"media upload outcome unconfirmed (HTTP {transport_status}); "
+                "the bytes may have been stored",
+                transient=True,
+            )
+
+        # An upload is not authorization to send through a replacement
+        # session or with a different encryption mode.
+        if (
+            self._session is not session
+            or session.is_room_encrypted(room_id) != room_encrypted
+            or (room_encrypted and not session.crypto_enabled)
+        ):
+            raise AdapterSendError(
+                "Matrix room or session changed after upload; retry with fresh state",
+                transient=True,
+            )
 
         wire_content = dict(template)
         if room_encrypted:
@@ -1464,6 +1624,7 @@ class MatrixAdapter(AdapterContract):
             txn_id=txn_id,
             redacts_event_id=None,
             wire_content=wire_content,
+            media_encryption=room_encrypted,
         )
 
     # -- Inbound callback ---------------------------------------------------

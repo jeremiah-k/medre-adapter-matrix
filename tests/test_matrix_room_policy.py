@@ -68,7 +68,11 @@ def _make_result(room: str = _ROOM, event_id: str = "evt-1") -> RenderingResult:
 
 def _send_client() -> MagicMock:
     client = MagicMock(name="mock_async_client")
-    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent-1"))
+    client.room_send = AsyncMock(
+        return_value=SimpleNamespace(
+            event_id="$sent-1", transport_response=SimpleNamespace(status=200)
+        )
+    )
     client.rooms = {}
     return client
 
@@ -130,17 +134,100 @@ def _wire_ingress(**config_overrides: Any) -> tuple[
     return adapter, session, client, admitted, checkpoints
 
 
-async def test_plaintext_room_refused_without_sdk_send() -> None:
-    """A room nio reports as unencrypted must not reach room_send."""
+async def test_server_confirmed_plaintext_room_refused_without_sdk_send() -> None:
+    """A room whose server lookup answers plaintext must not reach room_send.
+
+    A local ``encrypted == False`` flag is nio's default, not affirmative
+    plaintext evidence, so the permanent refusal requires the room-scoped
+    ``m.room.encryption`` lookup to answer ``M_NOT_FOUND`` over HTTP 404.
+    """
     adapter = MatrixAdapter(_policy_config())
     client = _send_client()
     client.rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, encrypted=False)}
+    client.room_get_state_event = AsyncMock(
+        return_value=SimpleNamespace(status_code="M_NOT_FOUND", http_status=404)
+    )
     session = wire_mock_session(adapter, client)
     session._crypto_enabled = True
 
     with pytest.raises(AdapterPermanentError, match="not established as encrypted"):
         await adapter.deliver(_make_result())
 
+    assert client.room_send.await_count == 0
+    client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.encryption")
+
+
+async def test_server_reported_encryption_defers_not_permanent() -> None:
+    """A local False with a server-side encryption event defers, never terminates.
+
+    The join/initial-sync race: nio rooms carry ``encrypted=False`` until the
+    server's ``m.room.encryption`` event is applied locally. The room IS
+    encrypted server-side, so the refusal must be transient and durable work
+    survives until the session's state converges.
+    """
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config())
+    client = _send_client()
+    client.rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, encrypted=False)}
+    client.room_get_state_event = AsyncMock(
+        return_value=SimpleNamespace(content={"algorithm": "m.megolm.v1.aes-sha2"})
+    )
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    with pytest.raises(AdapterSendError, match="defers the send") as exc:
+        await adapter.deliver(_make_result())
+
+    assert exc.value.transient is True
+    assert client.room_send.await_count == 0
+
+
+async def test_unknown_lookup_verdict_defers_not_permanent() -> None:
+    """An unreadable server verdict fails closed as transient, not permanent.
+
+    Transport faults, other errcodes, and SDKs without the state-query API
+    establish nothing: the immediate send is still refused (no SDK call) and
+    the outcome stays retryable.
+    """
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config())
+    client = _send_client()
+    client.rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, encrypted=False)}
+    client.room_get_state_event = AsyncMock(side_effect=RuntimeError("sync fault"))
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    with pytest.raises(AdapterSendError, match="defers the send") as exc:
+        await adapter.deliver(_make_result())
+
+    assert exc.value.transient is True
+    assert client.room_send.await_count == 0
+
+
+async def test_unestablished_membership_after_lookup_defers() -> None:
+    """Membership re-read after the awaited lookup gates the verdict.
+
+    A client replacement or lost membership during the state confirmation
+    must defer the send, even when the lookup answered plaintext: the
+    refusal evidence is only consumed for a live, joined client.
+    """
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config())
+    client = _send_client()
+    client.rooms = {}
+    client.room_get_state_event = AsyncMock(
+        return_value=SimpleNamespace(status_code="M_NOT_FOUND", http_status=404)
+    )
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    with pytest.raises(AdapterSendError, match="membership is not established") as exc:
+        await adapter.deliver(_make_result())
+
+    assert exc.value.transient is True
     assert client.room_send.await_count == 0
 
 
@@ -164,7 +251,7 @@ async def test_unknown_room_state_is_transient_not_permanent() -> None:
     session._crypto_enabled = True
     # Room absent from client.rooms and absent from session tracking.
 
-    with pytest.raises(AdapterSendError, match="not yet established") as exc:
+    with pytest.raises(AdapterSendError, match="defers the send") as exc:
         await adapter.deliver(_make_result())
 
     assert exc.value.transient is True
@@ -176,10 +263,12 @@ async def test_session_tracked_plaintext_room_stays_permanent() -> None:
 
     Distinguishes the fail-closed contract from the startup race: this room's
     state IS established (session-tracked ``plaintext``), so the refusal is
-    permanent and no retry may re-attempt it.
+    permanent and no retry may re-attempt it. The server lookup is not
+    needed: session tracking is authoritative affirmative evidence.
     """
     adapter = MatrixAdapter(_policy_config())
     client = _send_client()
+    client.room_get_state_event = AsyncMock()
     session = wire_mock_session(adapter, client)
     session._crypto_enabled = True
     session._room_states[_ROOM] = "plaintext"
@@ -188,6 +277,7 @@ async def test_session_tracked_plaintext_room_stays_permanent() -> None:
         await adapter.deliver(_make_result())
 
     assert client.room_send.await_count == 0
+    client.room_get_state_event.assert_not_awaited()
 
 
 async def test_encrypted_room_sends_with_active_crypto() -> None:
@@ -378,3 +468,25 @@ async def test_plaintext_policy_filters_encrypted_ingress_before_admission(evide
         SimpleNamespace(stream_id="stream", sequence=1, completes_sync=True)
     )
     assert len(checkpoints) == 1
+
+
+async def test_encryption_arriving_during_lookup_requires_fresh_attempt() -> None:
+    """A new encryption projection must not bypass strict trust authorization."""
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config(verification_policy="strict"))
+    client = _send_client()
+    client.rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, encrypted=False)}
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    async def lookup(*args: Any) -> Any:
+        client.rooms[_ROOM].encrypted = True
+        return SimpleNamespace(
+            content={"algorithm": "m.megolm.v1.aes-sha2"}, http_status=200
+        )
+
+    client.room_get_state_event = AsyncMock(side_effect=lookup)
+    with pytest.raises(AdapterSendError, match="changed during confirmation"):
+        await adapter.deliver(_make_result())
+    client.room_send.assert_not_awaited()

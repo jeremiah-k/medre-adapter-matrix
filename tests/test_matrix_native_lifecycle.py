@@ -551,7 +551,9 @@ class TestAdapterEnvelopeDispatch:
     async def test_send_event_dispatch_keeps_existing_send_path(self) -> None:
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(
-            return_value=SimpleNamespace(event_id="$sent-1")
+            return_value=SimpleNamespace(
+                event_id="$sent-1", transport_response=SimpleNamespace(status=200)
+            )
         )
         mock_client.room_redact = AsyncMock()
         adapter = _make_adapter(mock_client)
@@ -574,7 +576,11 @@ class TestAdapterEnvelopeDispatch:
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock()
         mock_client.room_redact = AsyncMock(
-            return_value=SimpleNamespace(event_id="$redaction-1", room_id=_ROOM)
+            return_value=SimpleNamespace(
+                event_id="$redaction-1",
+                room_id=_ROOM,
+                transport_response=SimpleNamespace(status=200),
+            )
         )
         adapter = _make_adapter(mock_client)
 
@@ -621,7 +627,11 @@ class TestAdapterEnvelopeDispatch:
             txns_seen.append(kwargs["tx_id"])
             if calls <= 2:
                 raise ConnectionError("network glitch")
-            return SimpleNamespace(event_id="$redaction-1", room_id=_ROOM)
+            return SimpleNamespace(
+                event_id="$redaction-1",
+                room_id=_ROOM,
+                transport_response=SimpleNamespace(status=200),
+            )
 
         mock_client.room_redact = AsyncMock(side_effect=_flaky)
         adapter = _make_adapter(mock_client)
@@ -678,7 +688,11 @@ class TestRedactionRateLimitOwnership:
     async def test_redaction_honors_shared_cooldown_gate(self) -> None:
         mock_client = MagicMock()
         mock_client.room_redact = AsyncMock(
-            return_value=SimpleNamespace(event_id="$redaction-1", room_id=_ROOM)
+            return_value=SimpleNamespace(
+                event_id="$redaction-1",
+                room_id=_ROOM,
+                transport_response=SimpleNamespace(status=200),
+            )
         )
         adapter = _make_adapter(mock_client)
         # A sibling delivery already recorded a homeserver cooldown.
