@@ -1120,3 +1120,70 @@ async def test_upload_requires_confirmed_http_evidence(response: Any) -> None:
     assert not session.room_send_calls
     if getattr(response, "http_status", None) == 429:
         assert exc.value.retry_after_seconds == 0.25
+
+
+@pytest.mark.parametrize("boundary", ["load", "upload"])
+async def test_media_rechecks_cooldown_after_awaited_work(boundary: str) -> None:
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    response = SimpleNamespace(
+        content_uri="mxc://hs/up1", transport_response=SimpleNamespace(status=200)
+    )
+    store = StubContentStore(stored=stored)
+    session = StubEgressSession(upload_responses=[(response, None)])
+    adapter = make_adapter(session, make_seam(store))
+    load = store.load_for_event
+    upload = session.upload_media
+
+    async def load_with_cooldown(event_id: str, content_ref: str):
+        result = await load(event_id, content_ref)
+        adapter._remember_outbound_cooldown(60)
+        return result
+
+    async def upload_with_cooldown(**kwargs: Any):
+        result = await upload(**kwargs)
+        adapter._remember_outbound_cooldown(60)
+        return result
+
+    if boundary == "load":
+        store.load_for_event = load_with_cooldown  # type: ignore[method-assign]
+    else:
+        session.upload_media = upload_with_cooldown  # type: ignore[method-assign]
+    with pytest.raises(AdapterSendError, match="cooldown") as exc:
+        await adapter.deliver(send_media_result())
+    assert exc.value.transient
+    assert exc.value.retry_after_seconds > 0
+    assert len(session.upload_calls) == (1 if boundary == "upload" else 0)
+    assert session.room_send_calls == []
+
+
+async def test_media_reauthorizes_strict_trust_after_upload(monkeypatch) -> None:
+    stored = StoredAttachmentContent(
+        content_ref=CONTENT_REF, size_bytes=7, data=STORED_BYTES
+    )
+    response = SimpleNamespace(
+        content_uri="mxc://hs/up1", transport_response=SimpleNamespace(status=200)
+    )
+    session = StubEgressSession(
+        encrypted=True, upload_responses=[(response, {"v": "v2"})]
+    )
+    adapter = make_adapter(session, make_seam(StubContentStore(stored=stored)))
+    checks = []
+
+    async def check(
+        room_id: str, *, room_encrypted: bool, peer_trust: bool = True
+    ) -> None:
+        from medre.adapters.matrix.errors import MatrixSendError
+
+        checks.append((room_id, room_encrypted))
+        if session.upload_calls:
+            raise MatrixSendError("trust changed after upload", transient=True)
+
+    monkeypatch.setattr(adapter, "_check_encrypted_room_safety", check)
+    with pytest.raises(AdapterSendError, match="trust changed after upload") as exc:
+        await adapter.deliver(send_media_result())
+    assert exc.value.transient
+    assert checks == [(ROOM_ID, True), (ROOM_ID, True)]
+    assert len(session.upload_calls) == 1
+    assert session.room_send_calls == []
