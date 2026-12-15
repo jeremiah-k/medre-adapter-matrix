@@ -94,7 +94,11 @@ def _stub_client(
 ) -> MagicMock:
     """Build a duck-typed nio client with room membership and a device view."""
     client = MagicMock(name="nio_client")
-    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$evt-trust-ok"))
+    client.room_send = AsyncMock(
+        return_value=SimpleNamespace(
+            event_id="$evt-trust-ok", transport_response=SimpleNamespace(status=200)
+        )
+    )
     client.device_id = "BOTDEV"
     client.rooms = {ROOM: SimpleNamespace(users=room_users, members_synced=True)}
     client.room_devices = MagicMock(return_value=device_view)
@@ -750,7 +754,9 @@ async def test_fresh_strict_send_fetches_members_and_keys_before_authorization()
 
     async def send(**kwargs):
         order.append("send")
-        return SimpleNamespace(event_id="$fresh")
+        return SimpleNamespace(
+            event_id="$fresh", transport_response=SimpleNamespace(status=200)
+        )
 
     client.joined_members = AsyncMock(side_effect=members)
     client.keys_query = AsyncMock(side_effect=keys)

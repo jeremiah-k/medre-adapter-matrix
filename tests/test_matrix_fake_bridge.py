@@ -168,7 +168,7 @@ def _build_mock_nio_module() -> MagicMock:
     ) -> SimpleNamespace:
         return SimpleNamespace(
             event_id=f"$sent-{content.get('body', 'msg')[:12]}",
-            transport_response=None,
+            transport_response=SimpleNamespace(status=200),
         )
 
     client.room_send = AsyncMock(side_effect=_room_send)
@@ -1174,7 +1174,8 @@ class TestMatrixBridgeDirectErrorBoundary:
         adapter = MatrixAdapter(config)
 
         response = SimpleNamespace(
-            event_id="$successful-evt-001", transport_response=None
+            event_id="$successful-evt-001",
+            transport_response=SimpleNamespace(status=200),
         )
         mock_client = mock_nio.AsyncClient.return_value
         mock_client.room_send = AsyncMock(return_value=response)

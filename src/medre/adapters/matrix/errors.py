@@ -88,8 +88,8 @@ def response_errcode(response: Any) -> str:
 
 def is_nio_rate_limited_response(response: Any) -> bool:
     """Return whether a nio response represents Matrix rate limiting."""
-    if hasattr(response, "event_id"):
-        return False
+    if error_http_status(response) == 429:
+        return True
     errcode = getattr(response, "errcode", None) or ""
     if isinstance(errcode, str) and errcode.upper() == "M_LIMIT_EXCEEDED":
         return True

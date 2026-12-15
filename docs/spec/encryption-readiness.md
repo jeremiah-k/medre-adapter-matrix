@@ -42,8 +42,10 @@ defer the send as a transient refusal so durable delivery can retry after the
 session's state converges. Membership and local encryption state MUST be
 re-read from the live client after the awaited lookup, and crypto availability
 MUST be checked before any encrypted send; confirmation MUST NOT downgrade an
-affirmatively encrypted room to plaintext delivery. Room-state confirmation
-and the send or upload remain separate Matrix operations: a server-side
+affirmatively encrypted room to plaintext delivery. A change in the local encryption snapshot during confirmation or before media
+upload MUST defer delivery rather than authorize using the stale snapshot.
+After upload, a changed session or encryption snapshot MUST defer the room
+handoff. Room-state confirmation and the send or upload remain separate Matrix operations: a server-side
 encryption change after confirmation can still race plaintext bytes, so the
 gate provides no atomic server-side guarantee.
 

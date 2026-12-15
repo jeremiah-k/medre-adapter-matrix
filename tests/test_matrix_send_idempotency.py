@@ -94,6 +94,7 @@ def _make_result(
 def _make_send_response(event_id: str = "$sent-001") -> MagicMock:
     resp = MagicMock()
     resp.event_id = event_id
+    resp.transport_response = SimpleNamespace(status=200)
     return resp
 
 
@@ -391,6 +392,7 @@ class TestRateLimitTransient:
     def test_nio_success_not_rate_limited(self) -> None:
         resp = MagicMock()
         resp.event_id = "$ok"
+        resp.transport_response = SimpleNamespace(status=200)
         assert _is_nio_rate_limited_response(resp) is False
 
     async def test_rate_limit_response_retried(self) -> None:
@@ -581,6 +583,7 @@ class TestNioPermanentResponse:
     def test_success_not_permanent(self) -> None:
         resp = MagicMock()
         resp.event_id = "$ok"
+        resp.transport_response = SimpleNamespace(status=200)
         assert _is_nio_permanent_response(resp) is False
 
     def test_rate_limit_not_permanent(self) -> None:

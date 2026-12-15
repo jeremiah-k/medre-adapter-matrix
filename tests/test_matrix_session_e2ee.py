@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -230,6 +231,7 @@ class TestEncryptedRoomSafety:
             # Room not encrypted → should be fine
             response_mock = MagicMock()
             response_mock.event_id = "$event_123"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(
@@ -263,6 +265,7 @@ class TestEncryptedRoomSafety:
 
             response_mock = MagicMock()
             response_mock.event_id = "$event_123"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(
@@ -302,6 +305,7 @@ class TestEncryptedRoomSafety:
 
                 response_mock = MagicMock()
                 response_mock.event_id = "$event_456"
+                response_mock.transport_response = SimpleNamespace(status=200)
                 adapter._session._client.room_send = AsyncMock(
                     return_value=response_mock
                 )
@@ -337,6 +341,7 @@ class TestEncryptedRoomSafety:
 
             response_mock = MagicMock()
             response_mock.event_id = "$event_789"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(

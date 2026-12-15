@@ -278,6 +278,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-001"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -313,6 +314,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-002"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -356,6 +358,7 @@ class TestMatrixDeliveryHygiene:
 
         class _FakeResponse:
             event_id = "$sent-evt-003"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -842,6 +845,7 @@ class TestMatrixDeliveryIgnoreUnverifiedDevices:
 
         class _FakeResponse:
             event_id = "$evt-iud-default"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -867,6 +871,7 @@ class TestMatrixDeliveryIgnoreUnverifiedDevices:
 
         class _FakeResponse:
             event_id = "$evt-iud-true"
+            transport_response = SimpleNamespace(status=200)
 
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(return_value=_FakeResponse())
@@ -1152,3 +1157,31 @@ class TestStartFailureCleanup:
         await adapter._on_room_message(event_dict)
 
         assert inbound_collector.events == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(event_id="$unconfirmed"),
+        SimpleNamespace(event_id=17, http_status=200),
+        SimpleNamespace(event_id="$limited", http_status=429, retry_after_ms=250),
+        SimpleNamespace(errcode="M_FORBIDDEN", http_status=502),
+    ],
+)
+async def test_room_handoff_requires_consistent_http_evidence(response) -> None:
+    config = _make_matrix_config()
+    adapter = MatrixAdapter(config)
+    client = MagicMock()
+    client.room_send = AsyncMock(return_value=response)
+    _wire_mock_session(adapter, client, config=config)
+    result = RenderingResult(
+        event_id="evt-evidence",
+        target_adapter="matrix-1",
+        target_channel="!room:server",
+        payload=_send_payload({"msgtype": "m.text", "body": "hello"}),
+    )
+    with pytest.raises(AdapterSendError) as exc:
+        await adapter.deliver(result)
+    assert exc.value.transient
+    if getattr(response, "http_status", None) == 429:
+        assert exc.value.retry_after_seconds == 0.25

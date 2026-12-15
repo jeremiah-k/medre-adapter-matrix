@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import logging
 import types
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -796,6 +797,7 @@ class TestRoomStateTracking:
 
             response_mock = MagicMock()
             response_mock.event_id = "$evt_plain"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(
@@ -860,6 +862,7 @@ class TestDeliveryRetry:
                 raise ConnectionError("network error")
             resp = MagicMock()
             resp.event_id = "$retry_success"
+            resp.transport_response = SimpleNamespace(status=200)
             return resp
 
         config = make_matrix_config()
@@ -932,7 +935,6 @@ class TestDeliveryRetry:
             nonlocal call_count
             call_count += 1
             # nio error shape: no event_id, definitive M_FORBIDDEN errcode
-            from types import SimpleNamespace
 
             return SimpleNamespace(status_code="M_FORBIDDEN", http_status=403)
 
@@ -981,6 +983,7 @@ class TestDeliveryRetry:
 
             response_mock = MagicMock()
             response_mock.event_id = "$diag_evt"
+            response_mock.transport_response = SimpleNamespace(status=200)
             adapter._session._client.room_send = AsyncMock(return_value=response_mock)
 
             result = RenderingResult(

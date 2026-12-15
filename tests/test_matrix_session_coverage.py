@@ -432,7 +432,9 @@ class TestRoomSend:
         session = MatrixSession(config)
         mock_client = MagicMock()
         mock_client.room_send = AsyncMock(
-            return_value=SimpleNamespace(event_id="$sent1")
+            return_value=SimpleNamespace(
+                event_id="$sent1", transport_response=SimpleNamespace(status=200)
+            )
         )
         session._client = mock_client
 

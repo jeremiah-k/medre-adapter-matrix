@@ -697,10 +697,13 @@ class MatrixSession:
             # Transport faults, non-awaitable test doubles, SDK differences:
             # no evidence either way.
             return "unknown"
+        if self._client is not client:
+            return "unknown"
         if response_errcode(response) == "M_NOT_FOUND":
             return "plaintext" if error_http_status(response) == 404 else "unknown"
         content = getattr(response, "content", None)
-        if isinstance(content, dict):
+        status = error_http_status(response)
+        if isinstance(content, dict) and status is not None and 200 <= status <= 299:
             return "encrypted"
         return "unknown"
 
@@ -1929,21 +1932,20 @@ class MatrixSession:
             self._client.add_response_callback(
                 self._on_sync_response, sync_response_cls
             )
-        room_send_error_cls = getattr(nio, "RoomSendError", None)
-        if room_send_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_room_send_error_response, room_send_error_cls
-            )
-        room_redact_error_cls = getattr(nio, "RoomRedactError", None)
-        if room_redact_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_room_redact_error_response, room_redact_error_cls
-            )
-        upload_error_cls = getattr(nio, "UploadError", None)
-        if upload_error_cls is not None:
-            self._client.add_response_callback(
-                self._on_upload_error_response, upload_error_cls
-            )
+        # The SDK can parse a success-shaped body over HTTP 429. Intercept
+        # both response shapes before its internal retry loop sleeps.
+        for names, callback in (
+            (("RoomSendError", "RoomSendResponse"), self._on_room_send_error_response),
+            (
+                ("RoomRedactError", "RoomRedactResponse"),
+                self._on_room_redact_error_response,
+            ),
+            (("UploadError", "UploadResponse"), self._on_upload_error_response),
+        ):
+            for name in names:
+                response_cls = getattr(nio, name, None)
+                if response_cls is not None:
+                    self._client.add_response_callback(callback, response_cls)
         if not self._durable_sync_enabled:
             await self._load_classic_checkpoint()
 

@@ -68,7 +68,11 @@ def _make_result(room: str = _ROOM, event_id: str = "evt-1") -> RenderingResult:
 
 def _send_client() -> MagicMock:
     client = MagicMock(name="mock_async_client")
-    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent-1"))
+    client.room_send = AsyncMock(
+        return_value=SimpleNamespace(
+            event_id="$sent-1", transport_response=SimpleNamespace(status=200)
+        )
+    )
     client.rooms = {}
     return client
 
@@ -464,3 +468,25 @@ async def test_plaintext_policy_filters_encrypted_ingress_before_admission(evide
         SimpleNamespace(stream_id="stream", sequence=1, completes_sync=True)
     )
     assert len(checkpoints) == 1
+
+
+async def test_encryption_arriving_during_lookup_requires_fresh_attempt() -> None:
+    """A new encryption projection must not bypass strict trust authorization."""
+    from medre.core.contracts.adapter import AdapterSendError
+
+    adapter = MatrixAdapter(_policy_config(verification_policy="strict"))
+    client = _send_client()
+    client.rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, encrypted=False)}
+    session = wire_mock_session(adapter, client)
+    session._crypto_enabled = True
+
+    async def lookup(*args: Any) -> Any:
+        client.rooms[_ROOM].encrypted = True
+        return SimpleNamespace(
+            content={"algorithm": "m.megolm.v1.aes-sha2"}, http_status=200
+        )
+
+    client.room_get_state_event = AsyncMock(side_effect=lookup)
+    with pytest.raises(AdapterSendError, match="changed during confirmation"):
+        await adapter.deliver(_make_result())
+    client.room_send.assert_not_awaited()

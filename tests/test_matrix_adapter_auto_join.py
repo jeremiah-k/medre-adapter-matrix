@@ -101,6 +101,7 @@ class TestAdapterDeliverAutoJoin:
             # Set up room_send to return a valid response.
             send_resp = MagicMock(name="send_resp")
             send_resp.event_id = "$evt-123"
+            send_resp.transport_response = SimpleNamespace(status=200)
             mock_client.room_send = AsyncMock(return_value=send_resp)
 
             await adapter.deliver(result)
@@ -153,6 +154,7 @@ class TestAdapterDeliverAutoJoin:
             # Set up room_send to return a valid response.
             send_resp = MagicMock(name="send_resp")
             send_resp.event_id = "$evt-123"
+            send_resp.transport_response = SimpleNamespace(status=200)
             mock_client.room_send = AsyncMock(return_value=send_resp)
 
             result = RenderingResult(
@@ -183,6 +185,7 @@ class TestAdapterDeliverAutoJoin:
 
             send_resp = MagicMock(name="send_resp")
             send_resp.event_id = "$evt-123"
+            send_resp.transport_response = SimpleNamespace(status=200)
             mock_client.room_send = AsyncMock(return_value=send_resp)
 
             result = RenderingResult(
