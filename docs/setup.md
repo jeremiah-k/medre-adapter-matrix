@@ -270,29 +270,59 @@ defaults.
 ### Expected Startup Output
 
 With the default 45-second wait, acknowledged progress precedes completed
-startup. A representative log sequence for the configured instance is:
+startup. Each line carries a local-time timestamp, level, and logger-name
+prefix (`<timestamp> [<level>] <logger>: <message>`); timestamps below are
+illustrative. A representative sequence for the configured instance is:
 
-```text
-INFO medre.runtime.app Starting adapter matrix.bridge
-INFO medre.adapters.bridge Waiting up to 45s for the first Matrix sync acknowledgement
-INFO medre.adapters.bridge.session Matrix durable sync acknowledged its first batch (completes_sync=True)
-INFO medre.adapters.matrix.adapter Matrix adapter bridge health=healthy reasons=none
-INFO medre.adapters.bridge MatrixAdapter bridge started
+```console
+2026-12-16T08:00:00+0000 [INFO] medre: MEDRE starting (medre) with 1 adapter(s): bridge
+2026-12-16T08:00:00+0000 [INFO] medre.runtime.app: Starting adapter matrix.bridge
+2026-12-16T08:00:00+0000 [INFO] medre.adapters.bridge: Waiting up to 45s for the first Matrix sync acknowledgement
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.bridge.session: Matrix durable sync acknowledged its first batch (completes_sync=True)
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.matrix.adapter: Matrix adapter bridge health=healthy reasons=none
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.bridge: MatrixAdapter bridge started
+2026-12-16T08:00:02+0000 [INFO] medre.runtime.app: Adapter matrix.bridge started in 2213ms (health=healthy)
+2026-12-16T08:00:02+0000 [INFO] medre: matrix.bridge  ready  2.2s
+2026-12-16T08:00:02+0000 [INFO] medre:   user id @bot:localhost · device <device>
+2026-12-16T08:00:02+0000 [INFO] medre: All adapters ready — MEDRE runtime running
 ```
 
-If the wait expires, startup instead reports `degraded` with reason
-`waiting_initial_sync_ack` and native recovery remains active. Other failure or
-crypto restrictions can also prevent healthy startup. A later acknowledged
-sync updates current health without rewriting the startup observation.
+The consolidated startup banner between the per-adapter lines and the final
+readiness line also reports config, state-dir, installation, limits, routes,
+and storage facts; the core
+[running guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/running-medre.md#expected-startup-output)
+shows the full shape. If the wait expires, startup instead reports `degraded`
+with reason `waiting_initial_sync_ack` and native recovery remains active.
+Other failure or crypto restrictions can also prevent healthy startup. A later
+acknowledged sync updates current health without rewriting the startup
+observation.
 
 ### Expected Shutdown Output
 
-```text
-INFO  medre  Shutdown requested — stopping
-INFO  medre  MatrixAdapter stopped
-INFO  medre  PipelineRunner stopped
-INFO  medre  Matrix runtime shut down cleanly
+Stopping `medre run` with Ctrl+C logs the sequence below (timestamps
+illustrative). Line prefixes show local time; the receipt line's parenthesized
+clock is recorded in UTC, so the two agree in the example because its host runs
+with a UTC offset. SIGTERM produces the same shutdown without the
+`KeyboardInterrupt` line, and a repeated signal never interrupts an owner's
+cleanup:
+
+```console
+2026-12-16T08:05:00+0000 [INFO] medre: KeyboardInterrupt — shutting down
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime shutting down
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime shutdown requested
+2026-12-16T08:05:00+0000 [INFO] medre.adapters.bridge: MatrixAdapter bridge stopped
+2026-12-16T08:05:00+0000 [INFO] medre.runtime.app: Adapter matrix.bridge stopped
+2026-12-16T08:05:00+0000 [INFO] medre.runtime.app: Runtime stopped
+2026-12-16T08:05:00+0000 [INFO] medre:   drain completed (timeout=10s)
+2026-12-16T08:05:00+0000 [INFO] medre:   Shutdown requested 1 time(s) observed so far; first request 0.1s before this line (at 2026-12-16T08:04:59.912345+00:00)
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime stopped (1 adapter(s))
+2026-12-16T08:05:00+0000 [INFO] medre:   Accounting: inbound=0 outbound_delivered=0 outbound_failed=0 loop_prevented=0 capacity_rejections=0
+2026-12-16T08:05:00+0000 [INFO] medre: MEDRE stopped
 ```
+
+The drain budget is `shutdown_drain_timeout_seconds` (10 seconds by default);
+in-flight deliveries that miss it are abandoned with persisted evidence, not
+silently lost.
 
 ### Health States
 
