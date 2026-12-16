@@ -16,15 +16,15 @@ presentation, see [Message presentation](../README.md#message-presentation).
 
 ### Prerequisites
 
-| Requirement       | Details                                                                                                                         |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Matrix homeserver | Synapse or Conduit, local or reachable over the network                                                                         |
-| Bot account       | A dedicated Matrix user, not your personal account                                                                              |
-| Python            | 3.12 or later                                                                                                                   |
-| Package install   | Install matrix in the MEDRE environment once (see [Install](../README.md#install)); the crypto backend installs as a dependency |
-| Access token      | Obtained via login API, Element UI, or the auth command                                                                         |
-| A test room       | Encrypted, bot has joined it (the setup below selects encrypted rooms)                                                          |
-| Network access    | Your machine can reach the homeserver's HTTP(S) port                                                                            |
+| Requirement       | Details                                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Matrix homeserver | Synapse or Conduit, local or reachable over the network                                                                             |
+| Bot account       | A dedicated Matrix user, not your personal account                                                                                  |
+| Python            | 3.12 or later                                                                                                                       |
+| Package install   | Install matrix in the MEDRE environment once (see [Install](../README.md#install)); the crypto backend installs as a dependency     |
+| Credentials       | Saved by `medre adapter matrix auth login` (recommended); the login API and Element UI routes are a credential-only manual fallback |
+| A test room       | Encrypted, bot has joined it (the setup below selects encrypted rooms)                                                              |
+| Network access    | Your machine can reach the homeserver's HTTP(S) port                                                                                |
 
 You do not need Docker, a domain name, or federation. MEDRE connects to an
 existing homeserver account; it does not host or administer the homeserver.
@@ -58,7 +58,7 @@ medre adapter matrix auth login \
 For automation, pipe the password instead of placing it on the command line:
 
 ```bash
-printf '%s\n' "$MATRIX_PASSWORD" | \
+printf '%s\n' "$bot_password" | \
   medre adapter matrix auth login \
     --homeserver https://matrix.example.com \
     --user @bot:example.com \
@@ -99,26 +99,33 @@ when possible. MEDRE refuses automatic rotation when the homeserver already has
 an identity that does not match local state. Account-signing backup and restore
 are covered in [Encryption readiness](../README.md#encryption-readiness).
 
-#### Login API (curl)
+#### Manual token fallback (credential-only)
+
+When the auth command cannot run, a raw access token can be obtained by hand.
+This fallback is credential-only: nothing is saved to the credential sidecar
+and no E2EE store or cross-signing material is prepared, so encrypted rooms
+stay undecryptable until `medre adapter matrix auth login --adapter-id <id>`
+bootstraps the device identity. Prefer the auth command whenever it is
+available.
 
 The bot account must already exist on the homeserver; create it as you would
 any other account. On a locally hosted test server, the Synapse registration
 tool creates users; see the
 [developer testing guide](https://github.com/jeremiah-k/medre/blob/main/docs/dev/testing.md#local-synapse-homeserver-for-matrix-testing).
 
+Call the login API directly:
+
 ```bash
-# Get a token
 curl -s -X POST \
   -d '{"type":"m.login.password","user":"bot","password":"secret"}' \
   http://localhost:8008/_matrix/client/v3/login
 ```
 
-The response JSON includes an `access_token` field. Copy that value.
-
-#### Element UI
-
-Open Element, log in as the bot user, go to Settings → Help and About → copy
-the access token.
+The response JSON includes an `access_token` field; copy that value. Element
+users can instead log in as the bot account and copy the token from Settings →
+Help and About. Supply the token to the runtime through the
+`MEDRE_ADAPTER__<TOKEN>__ACCESS_TOKEN` environment override; never place it in
+a hand-edited or version-controlled file.
 
 #### Token handling
 
@@ -183,7 +190,18 @@ export MEDRE_ADAPTER__BRIDGE__ROOM_ALLOWLIST='!abc123:localhost,!def456:localhos
 
 #### Configure and start the runtime
 
-Save a private `matrix.yaml` with an explicit instance and room allowlist:
+Create the connection draft offline with the native setup form. It prompts for
+the homeserver URL, the bot user ID, and an access token (leave it blank to
+resolve credentials from the sidecar or environment at runtime) and writes the
+instance under `adapters.matrix.bridge`. An access token entered at the prompt
+is stored in that output file, which the form creates owner-only (mode 0600)
+and never overwrites:
+
+```bash
+medre config native --transport matrix --adapter-id bridge --output matrix.yaml
+```
+
+Then set the room allowlist and any other options in the saved file:
 
 ```yaml
 adapters:
@@ -203,7 +221,10 @@ in an encrypted room it cannot decrypt any message, so nothing is processed.
 library does not load; `e2ee_required` fails startup instead of downgrading.
 
 Supply account settings through MEDRE's environment overrides or the adapter's
-credential sidecar. The instance token matches `adapters.matrix.bridge`:
+credential sidecar; the instance token matches `adapters.matrix.bridge`. The
+recommended path is `medre adapter matrix auth login --adapter-id bridge`, which
+writes the sidecar and prepares the E2EE store. A credential-only setup instead
+pins the fields with environment overrides:
 
 ```bash
 export MEDRE_ADAPTER__BRIDGE__HOMESERVER=http://localhost:8008
@@ -214,43 +235,94 @@ medre config check --config matrix.yaml
 medre run --config matrix.yaml
 ```
 
-This example starts one Matrix connection. Add a second adapter and create the
-routes with [guided
+This example starts one Matrix connection. A route pairs two enabled adapter
+instances in one configuration file; `medre config bridge` refuses a
+single-instance file. To pair the Matrix adapter with a second native-form
+provider, extend the draft into a new file (guided commands never overwrite an
+existing path):
+
+```bash
+medre config native --transport SECOND --adapter-id SECOND_ID \
+  --config matrix.yaml --output connections-2.yaml
+```
+
+Then pair the routes from that file:
+
+```bash
+medre config bridge --config connections-2.yaml --output routes.yaml
+```
+
+[guided
 configuration](https://github.com/jeremiah-k/medre/blob/main/docs/ops/guided-configuration.md)
-to relay messages. `MATRIX_*` variables belong to test fixtures and direct
-harnesses; `medre run` uses `MEDRE_ADAPTER__<TOKEN>__<FIELD>` instead. Set the
-sync wait with `MEDRE_ADAPTER__BRIDGE__INITIAL_SYNC_TIMEOUT_SECONDS` and the
-request long-poll with `MEDRE_ADAPTER__BRIDGE__SYNC_TIMEOUT_MS` when overriding
-their defaults.
+explains each prompt. The written `routes.yaml` carries both enabled instances
+plus the routes, so `medre config check`, `medre routes plan`, and `medre run`
+read it. Hand-authored or otherwise non-native adapters instead add their
+connection block to the private file; pass the file containing both enabled
+instances to `medre config bridge`. `MATRIX_*` variables belong to test
+fixtures and direct harnesses; `medre run` uses
+`MEDRE_ADAPTER__<TOKEN>__<FIELD>` instead. Set the sync wait with
+`MEDRE_ADAPTER__BRIDGE__INITIAL_SYNC_TIMEOUT_SECONDS` and the request
+long-poll with `MEDRE_ADAPTER__BRIDGE__SYNC_TIMEOUT_MS` when overriding their
+defaults.
 
 ## Verify
 
 ### Expected Startup Output
 
 With the default 45-second wait, acknowledged progress precedes completed
-startup. A representative log sequence for the configured instance is:
+startup. Each line carries a local-time timestamp, level, and logger-name
+prefix (`<timestamp> [<level>] <logger>: <message>`); timestamps below are
+illustrative. A representative sequence for the configured instance is:
 
-```text
-INFO medre.runtime.app Starting adapter matrix.bridge
-INFO medre.adapters.bridge Waiting up to 45s for the first Matrix sync acknowledgement
-INFO medre.adapters.bridge.session Matrix durable sync acknowledged its first batch (completes_sync=True)
-INFO medre.adapters.matrix.adapter Matrix adapter bridge health=healthy reasons=none
-INFO medre.adapters.bridge MatrixAdapter bridge started
+```console
+2026-12-16T08:00:00+0000 [INFO] medre: MEDRE starting (medre) with 1 adapter(s): bridge
+2026-12-16T08:00:00+0000 [INFO] medre.runtime.app: Starting adapter matrix.bridge
+2026-12-16T08:00:00+0000 [INFO] medre.adapters.bridge: Waiting up to 45s for the first Matrix sync acknowledgement
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.bridge.session: Matrix durable sync acknowledged its first batch (completes_sync=True)
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.matrix.adapter: Matrix adapter bridge health=healthy reasons=none
+2026-12-16T08:00:02+0000 [INFO] medre.adapters.bridge: MatrixAdapter bridge started
+2026-12-16T08:00:02+0000 [INFO] medre.runtime.app: Adapter matrix.bridge started in 2213ms (health=healthy)
+2026-12-16T08:00:02+0000 [INFO] medre: matrix.bridge  ready  2.2s
+2026-12-16T08:00:02+0000 [INFO] medre:   user id @bot:localhost · device <device>
+2026-12-16T08:00:02+0000 [INFO] medre: All adapters ready — MEDRE runtime running
 ```
 
-If the wait expires, startup instead reports `degraded` with reason
-`waiting_initial_sync_ack` and native recovery remains active. Other failure or
-crypto restrictions can also prevent healthy startup. A later acknowledged
-sync updates current health without rewriting the startup observation.
+The consolidated startup banner between the per-adapter lines and the final
+readiness line also reports config, state-dir, installation, limits, routes,
+and storage facts; the core
+[running guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/running-medre.md#expected-startup-output)
+shows the full shape. If the wait expires, startup instead reports `degraded`
+with reason `waiting_initial_sync_ack` and native recovery remains active.
+Other failure or crypto restrictions can also prevent healthy startup. A later
+acknowledged sync updates current health without rewriting the startup
+observation.
 
 ### Expected Shutdown Output
 
-```text
-INFO  medre  Shutdown requested — stopping
-INFO  medre  MatrixAdapter stopped
-INFO  medre  PipelineRunner stopped
-INFO  medre  Matrix runtime shut down cleanly
+Stopping `medre run` with Ctrl+C logs the sequence below (timestamps
+illustrative). Line prefixes show local time; the receipt line's parenthesized
+clock is recorded in UTC, so the two agree in the example because its host runs
+with a UTC offset. SIGTERM produces the same shutdown without the
+`KeyboardInterrupt` line, and a repeated signal never interrupts an owner's
+cleanup:
+
+```console
+2026-12-16T08:05:00+0000 [INFO] medre: KeyboardInterrupt — shutting down
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime shutting down
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime shutdown requested
+2026-12-16T08:05:00+0000 [INFO] medre.adapters.bridge: MatrixAdapter bridge stopped
+2026-12-16T08:05:00+0000 [INFO] medre.runtime.app: Adapter matrix.bridge stopped
+2026-12-16T08:05:00+0000 [INFO] medre.runtime.app: Runtime stopped
+2026-12-16T08:05:00+0000 [INFO] medre:   drain completed (timeout=10s)
+2026-12-16T08:05:00+0000 [INFO] medre:   Shutdown requested 1 time(s) observed so far; first request 0.1s before this line (at 2026-12-16T08:04:59.912345+00:00)
+2026-12-16T08:05:00+0000 [INFO] medre: Runtime stopped (1 adapter(s))
+2026-12-16T08:05:00+0000 [INFO] medre:   Accounting: inbound=0 outbound_delivered=0 outbound_failed=0 loop_prevented=0 capacity_rejections=0
+2026-12-16T08:05:00+0000 [INFO] medre: MEDRE stopped
 ```
+
+The drain budget is `shutdown_drain_timeout_seconds` (10 seconds by default);
+in-flight deliveries that miss it are abandoned with persisted evidence, not
+silently lost.
 
 ### Health States
 
@@ -354,7 +426,7 @@ processes messages from rooms without encryption.
 
 | Symptom                                      | Likely cause                                                                                                          | Fix                                                                                                                                                                                                                                                                                              |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `M_UNKNOWN_TOKEN` on startup                 | Expired or invalid access token                                                                                       | Generate a new token via login API or Element                                                                                                                                                                                                                                                    |
+| `M_UNKNOWN_TOKEN` on startup                 | Expired or invalid access token                                                                                       | Re-authenticate with `medre adapter matrix auth login` (add `--adapter-id <id>` to keep the E2EE store); use `auth logout` first when switching between password and OAuth                                                                                                                       |
 | `M_FORBIDDEN Invalid username/password`      | Wrong credentials                                                                                                     | Verify user ID and password encoding                                                                                                                                                                                                                                                             |
 | Adapter enters `failed` state                | Unsafe stale-sync recycle, durable sync-state reset failure, lost login state, or another fail-closed lifecycle error | Check logs, fix the underlying cause, then restart                                                                                                                                                                                                                                               |
 | Repeated `stale_sync_recoveries`             | Homeserver/network sync loop is not making durable progress                                                           | Check homeserver reachability and sync latency; tune `sync_stale_timeout_seconds` only after confirming normal long-poll timing (a positive value must exceed `sync_timeout_ms/1000 + 15`, or 15 seconds flat when the sync timeout is disabled, so healthy long-poll requests are not recycled) |
@@ -394,7 +466,8 @@ Cross-signing diagnostic fields are defined in the
 5. **Single-room testing only.** Multi-room behavior has not been tested against a
    real homeserver.
 6. **Reconnect does not recover from permanent auth failures.** Revoked/expired
-   tokens require a new token and manual restart.
+   tokens require re-running `medre adapter matrix auth login` and a manual
+   restart.
 7. **No metrics endpoint.** `medre diagnostics --format prometheus` exports a
    scrape-compatible text snapshot, but MEDRE does not run a Prometheus HTTP
    endpoint.
