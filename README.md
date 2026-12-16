@@ -119,12 +119,15 @@ select the adapter whose persistent device store should be prepared:
 
 ```bash
 medre adapter matrix auth login --oauth \
-  --user @relay:example.org --adapter-id matrix
-medre adapter matrix auth status
+  --user @relay:example.org --adapter-id bridge
+medre adapter matrix auth status --adapter-id bridge
 ```
 
-Use the configured adapter key for `--adapter-id`. The command displays the
-verification address and a short code. Approve only the login you initiated.
+`--adapter-id` takes the instance key under `adapters.matrix` in the runtime
+configuration — `bridge` in the [Configure](#configure) example — because that
+key selects the persistent E2EE store. Substitute the instance key the
+configuration actually uses. The command displays the verification address and
+a short code. Approve only the login you initiated.
 Homeserver discovery follows Matrix delegation; `--homeserver` can select an
 explicit server. `--client-id` supports an existing public client registration
 when dynamic registration is unavailable. Without `--adapter-id`, the command
@@ -142,7 +145,7 @@ already has signing keys requires restoring the original store. Deliberately
 replacing lost or conflicting account keys requires `--reset-cross-signing`:
 
 ```bash
-medre adapter matrix auth login --oauth --adapter-id matrix --reset-cross-signing
+medre adapter matrix auth login --oauth --adapter-id bridge --reset-cross-signing
 ```
 
 A reset can require other clients to verify the account identity again. It is
@@ -262,7 +265,7 @@ Installing dependencies or authenticating does not recover lost account signing
 keys. Runtime never resets that identity. To inspect the actual selected store:
 
 ```bash
-medre adapter matrix auth status --adapter-id matrix --config ~/medre/bridge.yaml
+medre adapter matrix auth status --adapter-id bridge --config ~/medre/bridge.yaml
 ```
 
 If a signing file exists but cannot be read, check ownership/read permissions
@@ -277,7 +280,7 @@ Do not copy tokens or device databases between applications. Validate and
 import that backup using the existing MEDRE credentials:
 
 ```bash
-medre adapter matrix auth restore-signing --adapter-id matrix \
+medre adapter matrix auth restore-signing --adapter-id bridge \
   --config ~/medre/bridge.yaml \
   --from /path/to/account-signing-backup.json
 ```
