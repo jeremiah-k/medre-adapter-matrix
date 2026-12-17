@@ -3,6 +3,8 @@
 The Matrix adapter for MEDRE.
 
 Use the [Matrix setup guide](docs/setup.md) to prepare and test the connection.
+Ready-made bridge configuration templates are in
+[configuration examples](examples/README.md).
 
 ## Install
 

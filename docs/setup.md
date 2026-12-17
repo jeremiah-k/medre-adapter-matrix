@@ -6,6 +6,8 @@ Install MEDRE and this adapter in the same environment first — see
 [Install](../README.md#install). For fake smoke, guided route creation, and
 alternative installation sources, see the
 [MEDRE Getting Started guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/getting-started.md).
+Ready-made bridge configurations that pair this adapter with other
+transports are in the [configuration examples](../examples/README.md).
 
 For an ordinary bridge, use a dedicated account on a homeserver you already
 have access to. You do not need homeserver administrator access. Server setup
