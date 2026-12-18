@@ -462,9 +462,11 @@ Cross-signing diagnostic fields are defined in the
    shared Matrix-adapter cooldown. Durable retries are scheduled no earlier than the
    larger of retry-policy backoff and the server hint; missing or invalid hints remain
    transient failures without a shared cooldown.
+
    MEDRE leaves client-global 429 handling unchanged for sync, join, and key-management
    requests, and does not guess a fixed send rate before the homeserver supplies
    rate-limit feedback.
+
 5. **Single-room testing only.** Multi-room behavior has not been tested against a
    real homeserver.
 6. **Reconnect does not recover from permanent auth failures.** Revoked/expired

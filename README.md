@@ -130,6 +130,7 @@ configuration — `bridge` in the [Configure](#configure) example — because th
 key selects the persistent E2EE store. Substitute the instance key the
 configuration actually uses. The command displays the verification address and
 a short code. Approve only the login you initiated.
+
 Homeserver discovery follows Matrix delegation; `--homeserver` can select an
 explicit server. `--client-id` supports an existing public client registration
 when dynamic registration is unavailable. Without `--adapter-id`, the command
@@ -213,9 +214,12 @@ operation for trusted rooms, not a trust verdict or a delivery receipt.
 Own-device cross-signing is handled independently during identity setup and
 runtime verification and does not establish trust in other users' devices.
 
-Operators may explicitly select `strict`: then encrypted sends require an
-affirmative local nio trust view for every recipient device, complete room
-membership, and SDK enforcement with `ignore_unverified_devices=False`.
+Operators may explicitly select `strict`: then encrypted sends require
+
+- an affirmative local nio trust view for every recipient device,
+- complete room membership, and
+- SDK enforcement with `ignore_unverified_devices=False`.
+
 Unknown/unverified peers cause a retryable, pre-handoff refusal. MEDRE does
 not currently offer an operator peer-verification workflow, and verification
 performed in a different Matrix client does not automatically populate
@@ -292,9 +296,12 @@ against the existing server identity before writing anything. Publication
 requires an absent destination and filesystem hard-link support; an existing
 file is never replaced. The source backup remains unchanged. A post-publication
 filesystem error can leave the complete file present: inspect status before
-retrying. Restart the bridge to sign its own device using the restored keys.
-A readable local file alone does not prove server/device verification. Import
-restores account-signing keys, not historical encrypted-room message keys.
+retrying.
+
+Restart the bridge to sign its own device using the restored keys. A readable
+local file alone does not prove server/device verification. Import restores
+account-signing keys, not historical encrypted-room message keys.
+
 Migrating an account from an MMRelay installation is covered in
 [Sharing a room with MMRelay](#sharing-a-room-with-mmrelay).
 
@@ -319,10 +326,13 @@ relay each other's messages back until the mesh and the room flood.
 On the MEDRE side, set the shared room in `room_allowlist` and keep the room
 encrypted, as the [Configure](#configure) example already shows. This adapter
 processes admitted room messages using their wire-authored text and stores
-embedded provenance as an untrusted claim. Configure the trust list on both
-sides: list the MMRelay account under this adapter's `trusted_relays` and
-have its operator list this bot's Matrix user ID under `matrix.trusted_relays`.
-Without this configuration, envelope-carrying peer messages are dropped.
+embedded provenance as an untrusted claim.
+
+Configure the trust list on both sides: list the MMRelay account under this
+adapter's `trusted_relays` and have its operator list this bot's Matrix user ID
+under `matrix.trusted_relays`. Without this configuration, envelope-carrying
+peer messages are dropped.
+
 MMRelay's [shared-rooms guide](https://github.com/jeremiah-k/meshtastic-matrix-relay/blob/main/docs/SHARED_ROOMS.md)
 documents the drops and warnings that decision produces. The MEDRE
 walkthrough — verification in both directions, what MEDRE ignores, privacy
