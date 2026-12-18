@@ -974,3 +974,180 @@ def test_trust_diagnostics_escape_native_identifier_controls() -> None:
     for message in [format_peer_device_trust_refusal(violation)]:
         assert "\n" not in message and "\x1b" not in message
         assert r"\n" in message and r"\x1b" in message
+
+
+# ===================================================================
+# Two-room trust isolation on one adapter/session lifetime
+# ===================================================================
+
+ROOM_A = "!trust-room-a:example.com"
+ROOM_B = "!trust-room-b:example.com"
+
+
+def _two_room_client() -> MagicMock:
+    """One stub client carrying two encrypted rooms with independent views.
+
+    Room A repeats the mixed verified/unverified set (Alice verified,
+    Carol unverified).  Room B has its own membership (Alice, Dave) and
+    its own device view with distinct device IDs, all verified.
+    """
+    view_a = _mixed_device_view()
+    view_b = {
+        ALICE: {"ALICE-B": _FakeDevice(True, "verified")},
+        DAVE: {"DAVEDEV": _FakeDevice(True, "verified")},
+    }
+    client = _stub_client(_mixed_room_users(), view_a)
+    client.rooms = {
+        ROOM_A: SimpleNamespace(users=_mixed_room_users(), members_synced=True),
+        ROOM_B: SimpleNamespace(users={ALICE: {}, DAVE: {}}, members_synced=True),
+    }
+    client.room_devices = MagicMock(
+        side_effect=lambda room_id: {ROOM_A: view_a, ROOM_B: view_b}[room_id]
+    )
+    return client
+
+
+def _two_room_device_views(client: MagicMock) -> dict[str, dict[str, _FakeDevice]]:
+    """Return the per-room views behind the stub's dispatching room_devices."""
+    return {
+        ROOM_A: client.room_devices.side_effect(ROOM_A),
+        ROOM_B: client.room_devices.side_effect(ROOM_B),
+    }
+
+
+def _wire_two_room_session(
+    adapter: MatrixAdapter, client: MagicMock, config: MatrixConfig
+) -> MatrixSession:
+    """Wire one real session with both rooms established as encrypted."""
+    session = wire_mock_session(adapter, client, config=config)
+    session._crypto_enabled = True
+    session._room_states[ROOM_A] = "encrypted"
+    session._room_states[ROOM_B] = "encrypted"
+    return session
+
+
+class TestTwoRoomTrustIsolation:
+    """Two encrypted rooms share one adapter, session, counter and cooldown.
+
+    A strict-trust refusal in room A is a pre-handoff transient for that
+    room only: it never reaches the SDK send path, it leaves room B fully
+    deliverable in the same adapter lifetime, and the per-room trust
+    reports never leak recipients or device views across rooms.
+    """
+
+    async def test_room_a_refusal_leaves_verified_room_b_deliverable(self) -> None:
+        config = _make_config(verification_policy="strict")
+        adapter = MatrixAdapter(config)
+        adapter.ctx = _make_ctx()
+        client = _two_room_client()
+        session = _wire_two_room_session(adapter, client, config)
+        assert session.encrypted_room_count == 2
+
+        with pytest.raises(AdapterSendError) as exc_info:
+            await adapter.deliver(_make_result(ROOM_A, "room a hello"))
+
+        assert exc_info.value.transient is True
+        message = str(exc_info.value)
+        assert ROOM_A in message
+        assert f"{CAROL}/CAROLDEV (trust state: unset)" in message
+        assert ROOM_B not in message
+        assert "DAVEDEV" not in message
+        client.room_send.assert_not_awaited()
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 1
+
+        delivery = await adapter.deliver(_make_result(ROOM_B, "room b hello"))
+
+        assert client.room_send.await_count == 1
+        assert client.room_send.await_args.kwargs["room_id"] == ROOM_B
+        assert delivery.native_message_id == "$evt-trust-ok"
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 1
+
+    async def test_per_room_trust_reports_do_not_leak_recipients(self) -> None:
+        config = _make_config(verification_policy="strict")
+        adapter = MatrixAdapter(config)
+        adapter.ctx = _make_ctx()
+        client = _two_room_client()
+        session = _wire_two_room_session(adapter, client, config)
+
+        report_a = await session.peer_device_trust_report(ROOM_A)
+        report_b = await session.peer_device_trust_report(ROOM_B)
+
+        assert [r.user_id for r in report_a.recipients] == [ALICE, CAROL]
+        assert [r.user_id for r in report_b.recipients] == [ALICE, DAVE]
+        # Room B sees its own Alice device, never room A's device view.
+        assert [d.device_id for d in report_b.recipients[0].devices] == ["ALICE-B"]
+        assert [d.device_id for d in report_b.recipients[1].devices] == ["DAVEDEV"]
+        violation_a = evaluate_peer_device_trust(report_a)
+        violation_b = evaluate_peer_device_trust(report_b)
+        assert violation_a is not None
+        assert violation_a.room_id == ROOM_A
+        assert [d.user_id for d in violation_a.unverified_devices] == [CAROL]
+        assert violation_b is None
+        assert report_a.trust_view_available is True
+        assert report_b.trust_view_available is True
+
+    async def test_refusal_counter_is_shared_but_outcome_is_room_scoped(self) -> None:
+        config = _make_config(verification_policy="strict")
+        adapter = MatrixAdapter(config)
+        adapter.ctx = _make_ctx()
+        client = _two_room_client()
+        views = _two_room_device_views(client)
+        # Both rooms start with one unverified device each.
+        views[ROOM_B][DAVE]["DAVEDEV"] = _FakeDevice(False, "unset")
+        _wire_two_room_session(adapter, client, config)
+
+        with pytest.raises(AdapterSendError):
+            await adapter.deliver(_make_result(ROOM_A, "room a hello"))
+        assert client.room_send.await_count == 0
+        with pytest.raises(AdapterSendError) as exc_info_b:
+            await adapter.deliver(_make_result(ROOM_B, "room b hello"))
+        assert f"{DAVE}/DAVEDEV" in str(exc_info_b.value)
+        assert client.room_send.await_count == 0
+        # The refusal counter counts both rooms on the shared adapter.
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 2
+
+        # Verifying only room B's device unblocks room B alone.
+        views[ROOM_B][DAVE]["DAVEDEV"].verified = True
+        views[ROOM_B][DAVE]["DAVEDEV"].trust_state = SimpleNamespace(name="verified")
+        delivery = await adapter.deliver(_make_result(ROOM_B, "room b hello"))
+        assert client.room_send.await_count == 1
+        assert client.room_send.await_args.kwargs["room_id"] == ROOM_B
+        assert delivery.native_message_id == "$evt-trust-ok"
+
+        with pytest.raises(AdapterSendError) as exc_info_a:
+            await adapter.deliver(_make_result(ROOM_A, "room a hello"))
+        assert ROOM_A in str(exc_info_a.value)
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 3
+        assert client.room_send.await_count == 1
+
+    async def test_shared_cooldown_defers_both_rooms_outcome_stays_room_scoped(
+        self,
+    ) -> None:
+        config = _make_config(verification_policy="strict")
+        adapter = MatrixAdapter(config)
+        adapter.ctx = _make_ctx()
+        client = _two_room_client()
+        _wire_two_room_session(adapter, client, config)
+        # One homeserver-directed cooldown is adapter-shared, not per-room.
+        adapter._remember_outbound_cooldown(60)
+
+        with pytest.raises(AdapterSendError) as deferred:
+            await adapter.deliver(_make_result(ROOM_B, "room b hello"))
+        assert deferred.value.transient is True
+        assert "cooldown" in str(deferred.value)
+        client.room_send.assert_not_awaited()
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 0
+
+        # Expiry releases room B, whose devices are verified.
+        adapter._outbound_cooldown_until = adapter._clock()
+        delivery = await adapter.deliver(_make_result(ROOM_B, "room b hello"))
+        assert client.room_send.await_count == 1
+        assert client.room_send.await_args.kwargs["room_id"] == ROOM_B
+        assert delivery.native_message_id == "$evt-trust-ok"
+
+        # Room A's trust gap survives the cooldown cycle untouched.
+        with pytest.raises(AdapterSendError) as exc_info:
+            await adapter.deliver(_make_result(ROOM_A, "room a hello"))
+        assert ROOM_A in str(exc_info.value)
+        assert adapter.diagnostics()["peer_device_trust_strict_refusals"] == 1
+        assert client.room_send.await_count == 1

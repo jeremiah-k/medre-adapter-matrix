@@ -195,6 +195,129 @@ async def test_durable_joined_members_populates_cache_not_room_projection() -> N
     assert report.recipients[0].devices[0].verified is True
 
 
+async def test_durable_two_room_membership_and_device_views_stay_room_scoped() -> None:
+    """Two rooms share one durable owner and device store; views stay room-scoped.
+
+    The locked joined-members cache path runs per room, the room projections
+    stay incomplete, and each room's trust report lists only that room's
+    recipients with the device trust read from the shared active device store.
+    """
+    import asyncio
+    import json
+    import re
+    from contextlib import asynccontextmanager, nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from urllib.parse import unquote
+
+    import nio
+    from nio.crypto import OlmDevice, TrustState
+    from nio.crypto.device import DeviceStore
+    from nio.durable.outbound import OutboundCrypto
+
+    from medre.adapters.matrix.session import MatrixSession
+    from medre.config.adapters.matrix import MatrixConfig
+
+    own = "@bot:example.org"
+    peer_a, peer_b = "@peer-a:example.org", "@peer-b:example.org"
+    room_a_id, room_b_id = "!room-a:example.org", "!room-b:example.org"
+
+    def make_room(room_id: str) -> nio.MatrixRoom:
+        room = nio.MatrixRoom(room_id, own, encrypted=True)
+        room.add_member(own, "Bot", None)
+        return room
+
+    room_a, room_b = make_room(room_a_id), make_room(room_b_id)
+    devices = DeviceStore()
+    for peer in (peer_a, peer_b):
+        device = OlmDevice(
+            peer, "PEERDEV", {"ed25519": "example", "curve25519": "example"}
+        )
+        device.trust_state = TrustState.verified
+        devices.add(device)
+    client = SimpleNamespace(
+        rooms={room_a_id: room_a, room_b_id: room_b},
+        encrypted_rooms={room_a_id, room_b_id},
+        device_store=devices,
+        device_id="BOT",
+        should_query_keys=False,
+        should_claim_keys=False,
+        _http_close_count=0,
+        client_session=None,
+        invalidate_outbound_session=Mock(),
+    )
+    if hasattr(nio.AsyncClient, "_http_binding"):
+        client._http_binding = lambda: nio.AsyncClient._http_binding(client)
+
+    @asynccontextmanager
+    async def async_transaction(**kwargs):
+        assert kwargs["phase"] == "crypto"
+        assert owner._crypto_lock.locked()
+        yield
+
+    room_members = {
+        room_a_id: {own: {}, peer_a: {}},
+        room_b_id: {own: {}, peer_b: {}},
+    }
+
+    async def per_room_members(method, path):
+        match = re.search(r"/rooms/([^/]+)/joined_members(?:\?.*)?$", path)
+        assert match is not None, path
+        joined = room_members[unquote(match.group(1))]
+        return json.dumps({"joined": joined}).encode()
+
+    owner = SimpleNamespace(
+        client=client,
+        _crypto_lock=asyncio.Lock(),
+        _assert_active=lambda: None,
+        _poison=Mock(),
+        _make_durable=AsyncMock(),
+        _store=SimpleNamespace(
+            transaction=lambda **_: nullcontext(),
+            async_transaction=async_transaction,
+        ),
+        _crypto=SimpleNamespace(
+            olm=SimpleNamespace(
+                tracked_users={own, peer_a, peer_b},
+                users_for_key_query=set(),
+                wedged_devices=(),
+                key_request_devices_no_session=(),
+            ),
+            capture=lambda: None,
+        ),
+        _transport=SimpleNamespace(request=AsyncMock(side_effect=per_room_members)),
+    )
+    owner._outbound = OutboundCrypto(owner)
+    client._durable_session = owner
+    client.joined_members = owner._outbound.joined_members
+    session = MatrixSession(
+        MatrixConfig(adapter_id="test", homeserver="https://example.org", user_id=own)
+    )
+    session._client = client
+    session._durable_sync_enabled = True
+
+    report_a = await session.peer_device_trust_report(room_a_id)
+    report_b = await session.peer_device_trust_report(room_b_id)
+
+    # One locked joined-members lookup per room, never a cross-room fetch.
+    assert owner._transport.request.await_count == 2
+    assert owner._outbound.member_cache == {
+        room_a_id: [own, peer_a],
+        room_b_id: [own, peer_b],
+    }
+    # The room projections stay incomplete; the cache carries the recipients.
+    assert room_a.members_synced is False and peer_b not in room_a.users
+    assert room_b.members_synced is False and peer_a not in room_b.users
+    assert report_a.trust_view_available is True
+    assert report_b.trust_view_available is True
+    assert [r.user_id for r in report_a.recipients] == [peer_a]
+    assert [r.user_id for r in report_b.recipients] == [peer_b]
+    assert report_a.recipients[0].devices[0].verified is True
+    assert report_b.recipients[0].devices[0].verified is True
+    assert report_a.recipients[0].devices[0].user_id == peer_a
+    assert report_b.recipients[0].devices[0].user_id == peer_b
+
+
 async def test_pinned_nio_keys_query_delegates_to_durable_locked_transaction(
     monkeypatch,
 ) -> None:
