@@ -11,6 +11,7 @@ import math
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -253,3 +254,31 @@ def make_matrix_config(**overrides: Any) -> MatrixConfig:
     }
     defaults.update(overrides)
     return MatrixConfig(**defaults)
+
+
+def make_live_tier_config(
+    homeserver: str,
+    user_id: str,
+    access_token: str,
+    *,
+    room_allowlist: set[str] | None,
+    store_path: str | Path | None,
+    adapter_id: str = "matrix-live-smoke",
+) -> MatrixConfig:
+    """Build the direct MatrixConfig shape the connectivity modules use.
+
+    The adapter defaults to ``e2ee_required`` encryption, and that mode
+    refuses to start without a crypto store, so a live-tier config carries
+    a fresh ``store_path`` (one directory per test run) and leaves the
+    encryption mode at its default.  Passing ``store_path=None`` builds
+    the store-less shape the adapter refuses to start; a plaintext run
+    opts out explicitly with ``encryption_mode="plaintext"`` instead.
+    """
+    return MatrixConfig(
+        adapter_id=adapter_id,
+        homeserver=homeserver,
+        user_id=user_id,
+        access_token=access_token,
+        room_allowlist=room_allowlist,
+        store_path=None if store_path is None else str(store_path),
+    )
