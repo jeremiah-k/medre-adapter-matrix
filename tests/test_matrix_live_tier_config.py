@@ -14,6 +14,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -94,3 +95,89 @@ class TestLiveTierStoreContract:
                 await adapter.stop()
         finally:
             compat.HAS_E2EE = original
+
+
+@pytest.mark.usefixtures("isolated_config_env")
+class TestAlphaFixtureOverrides:
+    """The alpha fixture files take their real values from explicit overrides."""
+
+    def test_run_session_fixture_loads_overridden_values(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The run-session fixture applies the adapter and route room overrides."""
+        from medre.config.env import apply_env_overrides
+        from medre.config.loader import load_config
+        from medre_matrix_tests.fixtures.matrix_alpha_configs import (
+            PLACEHOLDER_ACCESS_TOKEN,
+            apply_alpha_env_overrides,
+            apply_alpha_route_room_override,
+            write_run_session_config,
+        )
+
+        config_path = write_run_session_config(tmp_path)
+        text = Path(config_path).read_text(encoding="utf-8")
+        assert "token_from_environment" not in text
+
+        apply_alpha_env_overrides(
+            monkeypatch,
+            homeserver="https://override.example",
+            user_id="@alpha:override.example",
+            access_token="token_from_environment",
+            room_id="!real:override.example",
+        )
+        apply_alpha_route_room_override(monkeypatch, dest_room="!real:override.example")
+
+        config, _source, paths = load_config(config_path)
+        config = apply_env_overrides(config, paths)
+
+        matrix_runtime = dict(config.adapters.groups())["matrix"]["matrix_alpha"]
+        assert matrix_runtime.config.homeserver == "https://override.example"
+        assert matrix_runtime.config.user_id == "@alpha:override.example"
+        assert matrix_runtime.config.access_token == "token_from_environment"
+        assert matrix_runtime.config.access_token != PLACEHOLDER_ACCESS_TOKEN
+        assert matrix_runtime.config.room_allowlist == {"!real:override.example"}
+
+        route = next(r for r in config.routes.routes if r.route_id == "alpha_bridge")
+        assert route.dest_room == "!real:override.example"
+
+    def test_direct_adapter_fixture_loads_overridden_values(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The direct-adapter fixture applies the adapter and source room overrides."""
+        from medre.config.env import apply_env_overrides
+        from medre.config.loader import load_config
+        from medre_matrix_tests.fixtures.matrix_alpha_configs import (
+            PLACEHOLDER_ROOM_ID,
+            apply_alpha_env_overrides,
+            apply_alpha_route_room_override,
+            write_direct_adapter_config,
+        )
+
+        # The fixture's fake Meshtastic peer needs that adapter installed;
+        # the matrix-only environments skip this pin.
+        pytest.importorskip("medre.config.adapters.meshtastic")
+
+        config_path = write_direct_adapter_config(tmp_path)
+
+        apply_alpha_env_overrides(
+            monkeypatch,
+            homeserver="https://override.example",
+            user_id="@alpha:override.example",
+            access_token="token_from_environment",
+            room_id="!real:override.example",
+        )
+        apply_alpha_route_room_override(
+            monkeypatch, source_room="!real:override.example"
+        )
+
+        config, _source, paths = load_config(config_path)
+        config = apply_env_overrides(config, paths)
+
+        matrix_runtime = dict(config.adapters.groups())["matrix"]["matrix_alpha"]
+        assert matrix_runtime.config.homeserver == "https://override.example"
+        assert matrix_runtime.config.access_token == "token_from_environment"
+        assert matrix_runtime.config.room_allowlist == {"!real:override.example"}
+
+        route = next(r for r in config.routes.routes if r.route_id == "alpha_bridge")
+        assert route.source_room == "!real:override.example"
+        assert route.source_room != PLACEHOLDER_ROOM_ID

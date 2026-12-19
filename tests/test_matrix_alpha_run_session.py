@@ -34,6 +34,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from medre_matrix_tests.fixtures.matrix_alpha_configs import (
+    apply_alpha_env_overrides,
+    apply_alpha_route_room_override,
+    write_direct_adapter_config,
+    write_run_session_config,
+)
 from medre_matrix_tests.helpers.matrix import make_live_tier_config, matrix_send_payload
 
 # ---------------------------------------------------------------------------
@@ -73,125 +79,25 @@ _RUN_SESSION_TIMEOUT: float = 60.0
 # ---------------------------------------------------------------------------
 
 
-def _write_run_session_config(tmp_path: Path) -> str:
-    """Write a YAML config for ``run_bridge_session``.
+def _apply_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the explicit ``matrix_alpha`` overrides before any config load.
 
-    The route goes from a fake Matrix source adapter (``fake_matrix``) to
-    the real Matrix destination adapter (``matrix_alpha``).  Because
-    :func:`~medre.runtime.run_session.evidence._pick_source_adapter`
-    prefers matrix-platform adapters and picks the first alphabetically,
-    it selects ``fake_matrix`` — injecting the event there and routing it
-    to the real adapter for actual delivery.
-
-    A non-secret placeholder token is sufficient — the real token is
-    injected via environment override at test runtime.  ``load_config()``
-    validates :class:`~medre.config.adapters.matrix.MatrixConfig`
-    (requiring non-empty credentials) **before** ``apply_env_overrides``
-    runs, so the placeholder satisfies validation.  The file is written
-    under ``tmp_path`` only and is deleted with the temporary directory.
+    The gate variables above are inputs only: the config files carry
+    non-secret placeholders, and the real homeserver, identity, token, and
+    room reach the loaded config through core's environment override
+    layer — the same mechanism an operator uses. The access token never
+    appears in a config file.
     """
     assert MATRIX_HOMESERVER and MATRIX_USER_ID
-    assert MATRIX_ROOM_ID
+    assert MATRIX_ACCESS_TOKEN and MATRIX_ROOM_ID
 
-    db_path = (tmp_path / "alpha-session.db").as_posix()
-    config_content = f"""\
-runtime:
-  name: matrix-alpha-run-session
-  shutdown_timeout_seconds: 10
-
-logging:
-  level: WARNING
-  format: text
-
-storage:
-  backend: sqlite
-  path: '{db_path}'
-
-adapters:
-  matrix:
-    fake_matrix:
-      enabled: true
-      adapter_kind: fake
-      homeserver: https://fake.local
-      user_id: '@fake:local'
-      access_token: fake_token
-      room_allowlist: ['!fake:local']
-      encryption_mode: plaintext
-    matrix_alpha:
-      enabled: true
-      adapter_kind: real
-      homeserver: {json.dumps(MATRIX_HOMESERVER)}
-      user_id: {json.dumps(MATRIX_USER_ID)}
-      access_token: {json.dumps("placeholder_token_for_validation_only")}
-      room_allowlist: [{json.dumps(MATRIX_ROOM_ID)}]
-      encryption_mode: plaintext
-
-routes:
-  alpha_bridge:
-    source_adapters: [fake_matrix]
-    dest_adapters: [matrix_alpha]
-    directionality: source_to_dest
-    dest_room: {json.dumps(MATRIX_ROOM_ID)}
-    enabled: true
-"""
-    config_file = tmp_path / "alpha-run-session.yaml"
-    config_file.write_text(config_content, encoding="utf-8")
-    return str(config_file)
-
-
-def _write_direct_adapter_config(tmp_path: Path) -> str:
-    """Write a YAML config for direct adapter tests.
-
-    Uses real Matrix + fake Meshtastic with a bridge route.
-    A non-secret placeholder token is sufficient — the real token is
-    injected via environment override at test runtime.
-    """
-    assert MATRIX_HOMESERVER and MATRIX_USER_ID
-    assert MATRIX_ROOM_ID
-
-    db_path = (tmp_path / "alpha-direct.db").as_posix()
-    config_content = f"""\
-runtime:
-  name: matrix-alpha-direct-adapter
-  shutdown_timeout_seconds: 10
-
-logging:
-  level: WARNING
-  format: text
-
-storage:
-  backend: sqlite
-  path: '{db_path}'
-
-adapters:
-  matrix:
-    matrix_alpha:
-      enabled: true
-      adapter_kind: real
-      homeserver: {json.dumps(MATRIX_HOMESERVER)}
-      user_id: {json.dumps(MATRIX_USER_ID)}
-      access_token: {json.dumps("placeholder_token_for_validation_only")}
-      room_allowlist: [{json.dumps(MATRIX_ROOM_ID)}]
-      encryption_mode: plaintext
-  meshtastic:
-    fake_mesh:
-      enabled: true
-      adapter_kind: fake
-      connection_type: fake
-      origin_label: AlphaTest
-
-routes:
-  alpha_bridge:
-    source_adapters: [matrix_alpha]
-    dest_adapters: [fake_mesh]
-    directionality: source_to_dest
-    enabled: true
-    source_room: {json.dumps(MATRIX_ROOM_ID)}
-    dest_channel: '1'
-"""
-    config_file = tmp_path / "alpha-direct-config.yaml"
-    config_file.write_text(config_content, encoding="utf-8")
-    return str(config_file)
+    apply_alpha_env_overrides(
+        monkeypatch,
+        homeserver=MATRIX_HOMESERVER,
+        user_id=MATRIX_USER_ID,
+        access_token=MATRIX_ACCESS_TOKEN,
+        room_id=MATRIX_ROOM_ID,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -212,11 +118,13 @@ class TestMatrixAlphaRunSession:
     Requires all four ``MATRIX_*`` environment variables.
     """
 
-    async def test_run_bridge_session_happy_path(self, tmp_path) -> None:
+    async def test_run_bridge_session_happy_path(self, tmp_path, monkeypatch) -> None:
         """run_bridge_session with fake source → real Matrix dest produces valid report."""
         from medre.runtime.run_session.orchestration import run_bridge_session
 
-        config_path = _write_run_session_config(tmp_path)
+        _apply_env_overrides(monkeypatch)
+        apply_alpha_route_room_override(monkeypatch, dest_room=MATRIX_ROOM_ID)
+        config_path = write_run_session_config(tmp_path)
         storage_path = tmp_path / "matrix-alpha-session.db"
 
         report = await asyncio.wait_for(
@@ -303,13 +211,17 @@ class TestMatrixAlphaDirectAdapter:
     Requires all four ``MATRIX_*`` environment variables.
     """
 
-    async def test_direct_adapter_config_builds_and_starts(self, tmp_path) -> None:
+    async def test_direct_adapter_config_builds_and_starts(
+        self, tmp_path, monkeypatch
+    ) -> None:
         """Config with adapter_kind='real' for Matrix builds and starts."""
         from medre.config.env import apply_env_overrides
         from medre.config.loader import load_config
         from medre.runtime.builder import RuntimeBuilder
 
-        config_path = _write_direct_adapter_config(tmp_path)
+        _apply_env_overrides(monkeypatch)
+        apply_alpha_route_room_override(monkeypatch, source_room=MATRIX_ROOM_ID)
+        config_path = write_direct_adapter_config(tmp_path)
         config, _source, paths = load_config(config_path)
         config = apply_env_overrides(config, paths)
 
