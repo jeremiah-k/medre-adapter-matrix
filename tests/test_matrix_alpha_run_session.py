@@ -2,17 +2,17 @@
 
 Two test classes exercise the Matrix adapter against a live homeserver:
 
-- ``TestMatrixAlphaRunSession`` — exercises the full
-  :func:`~medre.runtime.run_session.orchestration.run_bridge_session`
-  orchestration path with a fake Matrix source adapter (``fake_matrix``)
-  and a real Matrix destination adapter (``matrix_alpha``).  Validates the
-  complete config→build→run→report lifecycle including storage receipts,
-  native refs, and report shape.
+- ``TestMatrixAlphaRuntimeBuilderApp`` — builds a real
+  :class:`~medre.runtime.builder.RuntimeBuilder` app from the alpha
+  config (a fake Matrix source adapter routed to the ``matrix_alpha``
+  destination adapter) and drives it in a test-only lifecycle: start,
+  one event through the source adapter's ``publish_inbound`` delivery
+  callback, a bounded storage receipt check, and a ``finally`` stop.
 
 - ``TestMatrixAlphaDirectAdapter`` — constructs
   :class:`~medre.adapters.matrix.adapter.MatrixAdapter` directly and
   exercises ``deliver`` / ``start`` / ``stop`` / ``diagnostics`` methods.
-  These do **not** exercise the ``run_bridge_session`` orchestration.
+  These do **not** exercise the runtime-builder app lifecycle.
 
 **Opt-in only.**  Skipped unless all four required ``MATRIX_*`` env vars
 are set.  Also tagged with the ``live`` marker so it is excluded from
@@ -25,12 +25,11 @@ connectivity.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -100,99 +99,107 @@ def _apply_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+async def _poll_for_delivery_receipt(
+    storage: Any,
+    event_id: str,
+    *,
+    expected: set[tuple[str, str]],
+    timeout: float,
+    interval: float = 0.1,
+) -> list[Any]:
+    """Poll storage until every expected route/target pair has a receipt.
+
+    Bounded by *timeout*; returns the latest receipt list either way, so
+    the caller's assertions describe what was or was not delivered.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    receipts: list[Any] = []
+    while True:
+        receipts = await storage.list_receipts_for_event(event_id)
+        observed = {
+            (receipt.route_id, receipt.target_adapter)
+            for receipt in receipts
+            if receipt.status != "queued"
+        }
+        if expected <= observed:
+            return receipts
+        now = asyncio.get_running_loop().time()
+        if now >= deadline:
+            return receipts
+        await asyncio.sleep(min(interval, deadline - now))
+
+
 # ---------------------------------------------------------------------------
-# Tests: run_bridge_session orchestration
+# Tests: the runtime-builder app smoke
 # ---------------------------------------------------------------------------
 
 
 @require_live
-class TestMatrixAlphaRunSession:
-    """Matrix alpha run-session live tests.
+class TestMatrixAlphaRuntimeBuilderApp:
+    """Matrix alpha runtime-builder app live tests.
 
-    Exercises the full ``run_bridge_session`` orchestration path with a
-    fake Matrix source adapter (``fake_matrix``) and a real Matrix
-    destination adapter (``matrix_alpha``).  Validates the complete
-    config→build→run→report lifecycle including storage receipts,
-    native refs, and report shape.
+    Builds a real ``RuntimeBuilder`` app from the alpha config — a fake
+    Matrix source adapter (``fake_matrix``) routed to the ``matrix_alpha``
+    destination adapter — and drives it in a test-only lifecycle: start,
+    inject one event through the source adapter's ``publish_inbound``
+    delivery callback, poll storage for the delivery receipt, and stop in
+    a ``finally`` block.
 
     Requires all four ``MATRIX_*`` environment variables.
     """
 
-    async def test_run_bridge_session_happy_path(self, tmp_path, monkeypatch) -> None:
-        """run_bridge_session with fake source → real Matrix dest produces valid report."""
-        from medre.runtime.run_session.orchestration import run_bridge_session
+    async def test_runtime_builder_app_delivers_injected_event(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """The app delivers one injected event to the matrix_alpha adapter."""
+        from medre.config.env import apply_env_overrides
+        from medre.config.loader import load_config
+        from medre.runtime.builder import RuntimeBuilder
+        from medre.runtime.smoke_ingress import (
+            make_smoke_event,
+            opt_out_content_ceiling_for_direct_ingress,
+        )
 
         _apply_env_overrides(monkeypatch)
         apply_alpha_route_room_override(monkeypatch, dest_room=MATRIX_ROOM_ID)
         config_path = write_run_session_config(tmp_path)
-        storage_path = tmp_path / "matrix-alpha-session.db"
 
-        report = await asyncio.wait_for(
-            run_bridge_session(
-                config_path=config_path,
-                storage_path=str(storage_path),
-                snapshot_dir=str(tmp_path),
-                message_text="MEDRE Matrix run-session test — safe to ignore",
-                message_count=1,
-                scenario="happy_path",
-            ),
-            timeout=_RUN_SESSION_TIMEOUT,
-        )
+        config, _source, paths = load_config(config_path)
+        config = apply_env_overrides(config, paths)
+        config = opt_out_content_ceiling_for_direct_ingress(config)
 
-        # --- Core report shape ---
-        assert report["status"] == "passed", (
-            f"run_bridge_session failed: "
-            f"{json.dumps(report, default=str, indent=2)}"
-        )
-        assert report["command"] == "run_session"
-        assert report["source_adapter"] == "fake_matrix"
-        assert "matrix_alpha" in report["target_adapters"]
-        assert report["message_count"] == 1
-        assert report["event_ids"]
-
-        # --- Storage assertions ---
-        assert Path(report["storage_path"]).exists()
-        assert report["storage_path"] == str(storage_path)
-        if report["final_snapshot_path"]:
-            assert Path(report["final_snapshot_path"]).exists()
-        assert report["storage_ephemeral"] is False
-
-        # --- Delivery receipts ---
-        receipts = report["delivery_receipts"]
-        assert receipts, "No delivery_receipts in report"
-        matrix_receipts = [
-            r for r in receipts if r.get("target_adapter") == "matrix_alpha"
-        ]
+        app = RuntimeBuilder(config, paths).build()
         assert (
-            len(matrix_receipts) > 0
-        ), f"No matrix_alpha receipts in delivery_receipts: {receipts}"
-        assert any(
-            r["status"] == "sent" for r in matrix_receipts
-        ), f"No 'sent' receipt for matrix_alpha: {matrix_receipts}"
+            "matrix_alpha" in app.adapters
+        ), f"Matrix adapter not built. Build failures: {app.build_failures}"
 
-        # --- Native refs ---
-        native_refs = report["native_refs"]
-        assert native_refs, "No native_refs in report"
-        matrix_refs = [r for r in native_refs if r.get("adapter") == "matrix_alpha"]
-        assert (
-            len(matrix_refs) > 0
-        ), f"No matrix_alpha entries in native_refs: {native_refs}"
-        for ref in matrix_refs:
-            native_id = ref.get("native_message_id") or ref.get("native_id", "")
-            assert native_id.startswith(
-                "$"
-            ), f"Expected Matrix event_id starting with '$', got: {native_id!r}"
-            channel = ref.get("native_channel_id") or ref.get("channel", "")
-            assert (
-                channel == MATRIX_ROOM_ID
-            ), f"Expected channel {MATRIX_ROOM_ID!r}, got: {channel!r}"
+        message_text = "MEDRE Matrix runtime-builder test — safe to ignore"
+        await asyncio.wait_for(app.start(), timeout=_RUN_SESSION_TIMEOUT)
+        try:
+            source = app.adapters["fake_matrix"]
+            event = make_smoke_event(source, message_text)
+            await source.publish_inbound(event)
 
-        # --- Redaction: access token must not appear in serialized report ---
-        assert MATRIX_ACCESS_TOKEN is not None
-        report_json = json.dumps(report, default=str)
-        assert (
-            MATRIX_ACCESS_TOKEN not in report_json
-        ), "MATRIX_ACCESS_TOKEN leaked into report JSON output"
+            receipts = await _poll_for_delivery_receipt(
+                app.storage,
+                event.event_id,
+                expected={("alpha_bridge", "matrix_alpha")},
+                timeout=_DELIVER_TIMEOUT,
+            )
+            matrix_receipts = [
+                r for r in receipts if r.target_adapter == "matrix_alpha"
+            ]
+            assert matrix_receipts, f"No matrix_alpha receipt: {receipts}"
+            for receipt in matrix_receipts:
+                assert (
+                    receipt.route_id == "alpha_bridge"
+                ), f"Unexpected route: {receipt}"
+                assert receipt.status == "sent", f"Delivery did not send: {receipt}"
+                assert receipt.adapter_message_id is not None and (
+                    receipt.adapter_message_id.startswith("$")
+                ), f"Expected a Matrix event_id starting with '$': {receipt}"
+        finally:
+            await asyncio.wait_for(app.stop(), timeout=_STOP_TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
