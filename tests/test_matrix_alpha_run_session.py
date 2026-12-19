@@ -34,7 +34,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from medre_matrix_tests.helpers.matrix import matrix_send_payload
+from medre_matrix_tests.helpers.matrix import make_live_tier_config, matrix_send_payload
 
 # ---------------------------------------------------------------------------
 # Module-level marker
@@ -335,25 +335,25 @@ class TestMatrixAlphaDirectAdapter:
         finally:
             await asyncio.wait_for(app.stop(), timeout=_STOP_TIMEOUT)
 
-    async def test_direct_adapter_send_and_verify_event_id(self) -> None:
+    async def test_direct_adapter_send_and_verify_event_id(self, tmp_path) -> None:
         """Send via direct MatrixAdapter.deliver() and verify event_id."""
         from medre.core.contracts.adapter import AdapterContext
         from medre.core.rendering.renderer import RenderingResult
 
         from medre.adapters.matrix.adapter import MatrixAdapter
-        from medre.config.adapters.matrix import MatrixConfig
 
         assert MATRIX_HOMESERVER is not None
         assert MATRIX_USER_ID is not None
         assert MATRIX_ACCESS_TOKEN is not None
         assert MATRIX_ROOM_ID is not None
 
-        config = MatrixConfig(
-            adapter_id="matrix-alpha-session",
-            homeserver=MATRIX_HOMESERVER,
-            user_id=MATRIX_USER_ID,
-            access_token=MATRIX_ACCESS_TOKEN,
+        config = make_live_tier_config(
+            MATRIX_HOMESERVER,
+            MATRIX_USER_ID,
+            MATRIX_ACCESS_TOKEN,
             room_allowlist={MATRIX_ROOM_ID},
+            store_path=tmp_path / "e2ee-store",
+            adapter_id="matrix-alpha-session",
         )
 
         ctx = AdapterContext(
@@ -392,25 +392,25 @@ class TestMatrixAlphaDirectAdapter:
         finally:
             await asyncio.wait_for(adapter.stop(), timeout=_STOP_TIMEOUT)
 
-    async def test_direct_adapter_diagnostics_after_send(self) -> None:
+    async def test_direct_adapter_diagnostics_after_send(self, tmp_path) -> None:
         """Verify MatrixAdapter diagnostics are complete after a direct send."""
         from medre.core.contracts.adapter import AdapterContext
         from medre.core.rendering.renderer import RenderingResult
 
         from medre.adapters.matrix.adapter import MatrixAdapter
-        from medre.config.adapters.matrix import MatrixConfig
 
         assert MATRIX_HOMESERVER is not None
         assert MATRIX_USER_ID is not None
         assert MATRIX_ACCESS_TOKEN is not None
         assert MATRIX_ROOM_ID is not None
 
-        config = MatrixConfig(
-            adapter_id="matrix-alpha-diag",
-            homeserver=MATRIX_HOMESERVER,
-            user_id=MATRIX_USER_ID,
-            access_token=MATRIX_ACCESS_TOKEN,
+        config = make_live_tier_config(
+            MATRIX_HOMESERVER,
+            MATRIX_USER_ID,
+            MATRIX_ACCESS_TOKEN,
             room_allowlist={MATRIX_ROOM_ID},
+            store_path=tmp_path / "e2ee-store",
+            adapter_id="matrix-alpha-diag",
         )
 
         ctx = AdapterContext(

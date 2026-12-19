@@ -62,8 +62,10 @@ descriptive reason string.
 
 **Known limitations (explicit):**
 
-- **No E2EE.** These tests target unencrypted rooms only.
-  End-to-end encryption is not part of the Matrix scope.
+- **Encryption posture.** Configs keep the adapter's default
+  ``e2ee_required`` mode with a fresh per-test crypto store; the homeserver
+  rooms themselves may be unencrypted. A plaintext run is an explicit
+  ``encryption_mode`` opt-out.
 - **No reactions, edits, deletes, or attachments.** Only ``m.text``
   delivery is tested.
 - **No admin API usage.** Tests do not call Matrix admin endpoints.
@@ -141,7 +143,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
-from medre_matrix_tests.helpers.matrix import matrix_send_payload
+from medre_matrix_tests.helpers.matrix import make_live_tier_config, matrix_send_payload
 
 # ---------------------------------------------------------------------------
 # Module-level marker — entire file is tagged "live" so it is excluded by the
@@ -194,22 +196,25 @@ require_synapse = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _make_config():
+def _make_config(tmp_path):
     """Build a MatrixConfig from the live environment variables.
+
+    The config keeps the adapter's default ``e2ee_required`` encryption
+    mode and supplies a fresh crypto store under ``tmp_path``: the
+    default mode refuses to start without a store, and a plaintext run
+    opts out explicitly instead.
 
     Sets ``room_allowlist`` to ``{MATRIX_ROOM_ID}`` when available so the
     default adapter only processes events in the designated test room,
     preventing unrelated traffic from a bot in multiple rooms.
     """
-    from medre.config.adapters.matrix import MatrixConfig
-
     assert MATRIX_HOMESERVER and MATRIX_USER_ID and MATRIX_ACCESS_TOKEN
-    return MatrixConfig(
-        adapter_id="matrix-live-smoke",
-        homeserver=MATRIX_HOMESERVER,
-        user_id=MATRIX_USER_ID,
-        access_token=MATRIX_ACCESS_TOKEN,
+    return make_live_tier_config(
+        MATRIX_HOMESERVER,
+        MATRIX_USER_ID,
+        MATRIX_ACCESS_TOKEN,
         room_allowlist={MATRIX_ROOM_ID} if MATRIX_ROOM_ID else None,
+        store_path=tmp_path / "e2ee-store",
     )
 
 
@@ -226,17 +231,15 @@ def _make_context():
     )
 
 
-def _make_config_with_allowlist(allowlist: set[str] | None):
-    """Build a MatrixConfig with a specific room_allowlist."""
-    from medre.config.adapters.matrix import MatrixConfig
-
+def _make_config_with_allowlist(allowlist: set[str] | None, tmp_path):
+    """Build a MatrixConfig with a specific room_allowlist and fresh store."""
     assert MATRIX_HOMESERVER and MATRIX_USER_ID and MATRIX_ACCESS_TOKEN
-    return MatrixConfig(
-        adapter_id="matrix-live-smoke",
-        homeserver=MATRIX_HOMESERVER,
-        user_id=MATRIX_USER_ID,
-        access_token=MATRIX_ACCESS_TOKEN,
+    return make_live_tier_config(
+        MATRIX_HOMESERVER,
+        MATRIX_USER_ID,
+        MATRIX_ACCESS_TOKEN,
         room_allowlist=allowlist,
+        store_path=tmp_path / "e2ee-store",
     )
 
 
@@ -276,7 +279,7 @@ class TestMatrixLiveSmoke:
 
     # -- Lifecycle: start, health, stop ------------------------------------
 
-    async def test_adapter_starts_and_reports_healthy(self):
+    async def test_adapter_starts_and_reports_healthy(self, tmp_path):
         """Start the adapter and verify health_check reports healthy.
 
         This validates:
@@ -287,7 +290,7 @@ class TestMatrixLiveSmoke:
         """
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = _make_context()
         await asyncio.wait_for(adapter.start(ctx), timeout=_ADAPTER_START_TIMEOUT)
         try:
@@ -299,7 +302,7 @@ class TestMatrixLiveSmoke:
         finally:
             await asyncio.wait_for(adapter.stop(), timeout=_ADAPTER_STOP_TIMEOUT)
 
-    async def test_adapter_health_unknown_after_stop(self):
+    async def test_adapter_health_unknown_after_stop(self, tmp_path):
         """Stop the adapter and verify health_check reports unknown.
 
         After ``stop()``, the internal ``_client`` is set to ``None``
@@ -307,7 +310,7 @@ class TestMatrixLiveSmoke:
         """
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = _make_context()
         await asyncio.wait_for(adapter.start(ctx), timeout=_ADAPTER_START_TIMEOUT)
         await asyncio.wait_for(adapter.stop(), timeout=_ADAPTER_STOP_TIMEOUT)
@@ -316,18 +319,18 @@ class TestMatrixLiveSmoke:
             info.health == "unknown"
         ), f"Expected unknown after stop, got {info.health!r}"
 
-    async def test_adapter_health_unknown_before_start(self):
+    async def test_adapter_health_unknown_before_start(self, tmp_path):
         """Health check on a never-started adapter returns unknown."""
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         info = await adapter.health_check()
         assert info.health == "unknown"
         assert info.platform == "matrix"
 
     # -- Outbound delivery --------------------------------------------------
 
-    async def test_send_text_message_captures_event_id(self):
+    async def test_send_text_message_captures_event_id(self, tmp_path):
         """Send a text message and verify the returned event_id.
 
         This validates:
@@ -340,7 +343,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = _make_context()
         await asyncio.wait_for(adapter.start(ctx), timeout=_ADAPTER_START_TIMEOUT)
         try:
@@ -377,7 +380,7 @@ class TestMatrixLiveSmoke:
 
     # -- Full lifecycle round-trip ------------------------------------------
 
-    async def test_full_lifecycle_start_send_stop(self):
+    async def test_full_lifecycle_start_send_stop(self, tmp_path):
         """Exercise start → send → health(healthy) → stop → health(unknown).
 
         A single ordered round-trip that validates the complete adapter
@@ -387,7 +390,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = _make_context()
 
         # 1. Start
@@ -458,7 +461,7 @@ class TestMatrixLiveSmoke:
 
     # -- Send and verify: echo suppression diagnostics ------------------------
 
-    async def test_live_send_does_not_publish_self_echo_when_observed(self):
+    async def test_live_send_does_not_publish_self_echo_when_observed(self, tmp_path):
         """Send a message, observe sync echo, verify self-echo suppression via diagnostics.
 
         Validates the send → sync → suppress pipeline using the adapter's
@@ -504,7 +507,7 @@ class TestMatrixLiveSmoke:
             shutdown_event=asyncio.Event(),
         )
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         await asyncio.wait_for(adapter.start(ctx), timeout=_ADAPTER_START_TIMEOUT)
         try:
             ts = int(time.time())
@@ -566,7 +569,7 @@ class TestMatrixLiveSmoke:
 
     # -- Allowlist enforcement -----------------------------------------------
 
-    async def test_live_allowlist_enforcement(self):
+    async def test_live_allowlist_enforcement(self, tmp_path):
         """Verify room_allowlist blocks inbound events from non-allowlisted rooms.
 
         Strategy:
@@ -596,7 +599,7 @@ class TestMatrixLiveSmoke:
         wrong_allowlist = {"!nonexistent-room:example.com"}
 
         # --- wrong allowlist ---
-        config_blocked = _make_config_with_allowlist(wrong_allowlist)
+        config_blocked = _make_config_with_allowlist(wrong_allowlist, tmp_path)
         publish_blocked = AsyncMock()
         ctx_blocked = AdapterContext(
             adapter_id="matrix-live-allowlist-blocked",
@@ -671,7 +674,7 @@ class TestMatrixLiveSmoke:
 
         # --- correct allowlist ---
         assert MATRIX_ROOM_ID is not None  # narrowed by @require_live gate
-        config_allowed = _make_config_with_allowlist({MATRIX_ROOM_ID})
+        config_allowed = _make_config_with_allowlist({MATRIX_ROOM_ID}, tmp_path)
         ctx_allowed = AdapterContext(
             adapter_id="matrix-live-allowlist-allowed",
             publish_inbound=AsyncMock(),
@@ -695,7 +698,7 @@ class TestMatrixLiveSmoke:
 
     # -- Health check operational --------------------------------------------
 
-    async def test_live_health_check_operational(self):
+    async def test_live_health_check_operational(self, tmp_path):
         """Verify health_check reflects connected state with full AdapterInfo.
 
         After ``start()``, health_check must return:
@@ -714,7 +717,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = AdapterContext(
             adapter_id="matrix-live-smoke",
             publish_inbound=AsyncMock(),
@@ -746,7 +749,7 @@ class TestMatrixLiveSmoke:
 
     # -- Restart idempotency ------------------------------------------------
 
-    async def test_live_restart_idempotency(self):
+    async def test_live_restart_idempotency(self, tmp_path):
         """Full start → stop → start → stop cycle verifies idempotent restart.
 
         Exercises the complete restart lifecycle:
@@ -763,7 +766,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        config = _make_config()
+        config = _make_config(tmp_path)
 
         # Cycle 1
         ctx1 = AdapterContext(
@@ -806,7 +809,7 @@ class TestMatrixLiveSmoke:
 
     # -- Adapter redelivery smoke --------------------------------------------
 
-    async def test_live_adapter_redelivery_smoke(self):
+    async def test_live_adapter_redelivery_smoke(self, tmp_path):
         """Verify the adapter supports re-delivery of a previously sent event.
 
         This test sends an event, then re-sends the same logical event
@@ -828,7 +831,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = AdapterContext(
             adapter_id="matrix-live-smoke",
             publish_inbound=AsyncMock(),
@@ -903,7 +906,7 @@ class TestMatrixLiveSmoke:
 
     # -- Inbound third-party message reception --------------------------------
 
-    async def test_inbound_message_received(self):
+    async def test_inbound_message_received(self, tmp_path):
         """Receive an inbound message from a third-party sender via live Matrix.
 
         Validates that ``publish_inbound`` fires when a message from a
@@ -946,7 +949,7 @@ class TestMatrixLiveSmoke:
             shutdown_event=asyncio.Event(),
         )
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         await asyncio.wait_for(adapter.start(ctx), timeout=_ADAPTER_START_TIMEOUT)
         try:
             # Wait up to 30 seconds for a third-party message to arrive.
@@ -1034,7 +1037,7 @@ class TestMatrixLiveSmoke:
 
     # -- Diagnostics snapshot verification -----------------------------------
 
-    async def test_live_diagnostics_snapshot_after_send(self):
+    async def test_live_diagnostics_snapshot_after_send(self, tmp_path):
         """Verify adapter.diagnostics() returns Matrix-specific fields after a send.
 
         After ``start()`` and a successful ``deliver()``, the diagnostics
@@ -1049,7 +1052,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = AdapterContext(
             adapter_id="matrix-live-smoke",
             publish_inbound=AsyncMock(),
@@ -1123,8 +1126,9 @@ class TestMatrixLiveSmoke:
             assert (
                 diag["sync_task_running"] is True
             ), "Expected sync_task_running=True after start"
-            assert diag["encryption_mode"] == "plaintext"
-            assert diag["crypto_enabled"] is False
+            assert diag["encryption_mode"] == "e2ee_required"
+            assert diag["crypto_enabled"] is True
+            assert diag["crypto_store_loaded"] is True
             assert isinstance(diag["transient_delivery_failures"], int)
             assert isinstance(diag["permanent_delivery_failures"], int)
             # At least one successful send means no permanent failures.
@@ -1151,7 +1155,7 @@ class TestMatrixLiveSmoke:
 
     # -- Bounded shutdown verification ----------------------------------------
 
-    async def test_live_bounded_shutdown_after_start(self):
+    async def test_live_bounded_shutdown_after_start(self, tmp_path):
         """Verify adapter.stop() completes within the timeout bound.
 
         After ``start()``, ``stop()`` must complete within the configured
@@ -1162,7 +1166,7 @@ class TestMatrixLiveSmoke:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = AdapterContext(
             adapter_id="matrix-live-smoke",
             publish_inbound=AsyncMock(),
@@ -1190,7 +1194,7 @@ class TestMatrixLiveSmoke:
 class TestMatrixLiveLocalSynapse:
     """Local Synapse-specific live tests requiring MATRIX_LOCAL_SYNAPSE=1."""
 
-    async def test_synapse_send_captures_event_id(self):
+    async def test_synapse_send_captures_event_id(self, tmp_path):
         """Send a message via local Synapse and verify Matrix event_id is captured.
 
         Validates:
@@ -1205,7 +1209,7 @@ class TestMatrixLiveLocalSynapse:
 
         from medre.adapters.matrix.adapter import MatrixAdapter
 
-        adapter = MatrixAdapter(_make_config())
+        adapter = MatrixAdapter(_make_config(tmp_path))
         ctx = AdapterContext(
             adapter_id="matrix-live-smoke",
             publish_inbound=AsyncMock(),
