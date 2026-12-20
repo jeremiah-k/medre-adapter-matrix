@@ -1,6 +1,6 @@
 # medre-adapter-matrix
 
-The Matrix adapter for MEDRE.
+The Matrix adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [Matrix setup guide](docs/setup.md) to prepare and test the connection.
 Ready-made bridge configuration templates are in
