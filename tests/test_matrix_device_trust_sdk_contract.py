@@ -139,6 +139,7 @@ async def test_durable_joined_members_populates_cache_not_room_projection() -> N
         client=client,
         _crypto_lock=asyncio.Lock(),
         _assert_active=lambda: None,
+        _sliding=None,
         _poison=Mock(),
         _make_durable=AsyncMock(),
         _store=SimpleNamespace(
@@ -270,6 +271,7 @@ async def test_durable_two_room_membership_and_device_views_stay_room_scoped() -
         client=client,
         _crypto_lock=asyncio.Lock(),
         _assert_active=lambda: None,
+        _sliding=None,
         _poison=Mock(),
         _make_durable=AsyncMock(),
         _store=SimpleNamespace(

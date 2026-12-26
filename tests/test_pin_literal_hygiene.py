@@ -7,7 +7,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from packaging.requirements import Requirement
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 _VERSION_LITERAL = re.compile(r"\d+(?:\.\d+){1,3}(?:[a-zA-Z0-9.+_-]*)?")
@@ -15,22 +15,75 @@ _VERSION_LITERAL = re.compile(r"\d+(?:\.\d+){1,3}(?:[a-zA-Z0-9.+_-]*)?")
 ROOT = Path(__file__).resolve().parents[1]
 
 ALLOWED_FILE_NAMES = {"pyproject.toml", "uv.lock"}
+REVIEWED_SDK_CONSTRAINT = Path(".github/ci/sdk-constraints.txt")
 SCAN_DIRECTORIES = ("src", "tests", "scripts", "docs", ".github")
 SCAN_ROOT_FILES = ("README.md", "renovate.json", "DEPENDENCY_LICENSES.md")
 
 
-def _declared_runtime_pins() -> dict[str, list[str]]:
-    """Read exact SDK versions and compatibility bounds from project metadata."""
+def _declared_runtime_requirements() -> dict[str, Requirement]:
+    """Read runtime SDK requirements declared in project metadata."""
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
     ]
-    pins: dict[str, list[str]] = {}
+    requirements: dict[str, Requirement] = {}
     for raw in project["dependencies"]:
         requirement = Requirement(raw)
         if canonicalize_name(requirement.name) != "medre":
-            pins[requirement.name] = [spec.version for spec in requirement.specifier]
-    assert pins and all(pins.values()), "runtime SDK constraints must be declared"
-    return pins
+            requirements[canonicalize_name(requirement.name)] = requirement
+    assert requirements and all(
+        requirement.specifier for requirement in requirements.values()
+    ), "runtime SDK constraints must be declared"
+    return requirements
+
+
+def _declared_runtime_pins() -> dict[str, list[str]]:
+    """Read compatibility bounds from project metadata."""
+    return {
+        requirement.name: [spec.version for spec in requirement.specifier]
+        for requirement in _declared_runtime_requirements().values()
+    }
+
+
+def _reviewed_constraint_lines() -> tuple[set[int], list[str]]:
+    """Validate exact declared SDK pins in the reviewed CI constraint file."""
+    path = ROOT / REVIEWED_SDK_CONSTRAINT
+    if not path.is_file():
+        return set(), []
+    declared = _declared_runtime_requirements()
+    allowed_lines: set[int] = set()
+    offenders: list[str] = []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            constraint = Requirement(line)
+        except InvalidRequirement:
+            offenders.append(
+                f"{REVIEWED_SDK_CONSTRAINT}:{line_number}: invalid constraint {line!r}"
+            )
+            continue
+        requirement = declared.get(canonicalize_name(constraint.name))
+        if requirement is None:
+            offenders.append(
+                f"{REVIEWED_SDK_CONSTRAINT}:{line_number}: unexpected package {constraint.name}"
+            )
+            continue
+        specs = list(constraint.specifier)
+        if len(specs) != 1 or specs[0].operator != "==":
+            offenders.append(
+                f"{REVIEWED_SDK_CONSTRAINT}:{line_number}: {constraint.name} must pin one exact version"
+            )
+            continue
+        if specs[0].version not in requirement.specifier:
+            offenders.append(
+                f"{REVIEWED_SDK_CONSTRAINT}:{line_number}: {constraint.name} "
+                f"{specs[0].version} is outside the declared supported range"
+            )
+            continue
+        allowed_lines.add(line_number)
+    return allowed_lines, offenders
 
 
 def _scanned_files() -> list[Path]:
@@ -53,6 +106,8 @@ def test_runtime_pin_values_stay_out_of_secondary_files():
         for name, values in _declared_runtime_pins().items()
     }
     offenders: list[str] = []
+    reviewed_lines, constraint_offenders = _reviewed_constraint_lines()
+    offenders.extend(constraint_offenders)
     for path in _scanned_files():
         relative = path.relative_to(ROOT)
         if path.name in ALLOWED_FILE_NAMES:
@@ -62,6 +117,12 @@ def test_runtime_pin_values_stay_out_of_secondary_files():
         if any(part.endswith(".egg-info") for part in relative.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        if relative == REVIEWED_SDK_CONSTRAINT:
+            text = "\n".join(
+                line
+                for line_number, line in enumerate(text.splitlines(), start=1)
+                if line_number not in reviewed_lines
+            )
         offenders.extend(
             f"{relative} mentions {name}"
             for name, pattern in patterns.items()
