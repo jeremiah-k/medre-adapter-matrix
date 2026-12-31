@@ -767,7 +767,7 @@ class MatrixAdapter(AdapterContract):
             adapter_id=self.adapter_id,
             platform=self.platform,
             role=self.role,
-            version="0.4.0",
+            version="0.4.1",
             capabilities=self._capabilities,
             health=health,
         )
